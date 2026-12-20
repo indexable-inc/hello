@@ -1,0 +1,358 @@
+#![forbid(unsafe_code)]
+
+use crate::{
+    channel::{
+        unix_now_secs, verify_and_append, ChannelDag, ChannelRecord, HomeStore, InviteToken,
+        PeerRecord,
+    },
+    crypto::{CryptoError, Identity, NoiseSession, PeerId},
+    p2p::{
+        open_incoming_packet, send_0rtt, send_0rtt_via_relay, sign_join_announce,
+        verify_join_announce, P2pError, ProtoMsg, RelayRouter, FRAME_RELAY_FORWARD,
+    },
+    wal::{atomic_write, ChannelId, Envelope, KIND_LIVE_DATAGRAM},
+};
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+    net::{SocketAddr, UdpSocket},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug)]
+pub struct DaemonConfig {
+    pub home: PathBuf,
+    pub udp_addr: String,
+    pub relay_addr: Option<String>,
+    pub sync_interval_ms: u64,
+    pub relay_mode: bool,
+}
+
+pub struct RunningDaemon {
+    addr: SocketAddr,
+    quit: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl RunningDaemon {
+    pub fn spawn(cfg: DaemonConfig) -> Result<Self, P2pError> {
+        let mut daemon = Daemon::bind(cfg)?;
+        let addr = daemon.local;
+        let quit = Arc::new(AtomicBool::new(false));
+        let flag = quit.clone();
+        let worker = thread::Builder::new().spawn(move || {
+            if let Err(e) = daemon.run(&flag) {
+                eprintln!("daemon stopped: {e}");
+            }
+        })?;
+        Ok(Self {
+            addr,
+            quit,
+            worker: Some(worker),
+        })
+    }
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+    pub fn stop(self) {
+        drop(self);
+    }
+}
+
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        self.quit.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub fn run_daemon_blocking(cfg: DaemonConfig) -> Result<(), P2pError> {
+    let mut daemon = Daemon::bind(cfg)?;
+    writeln!(io::stdout(), "listening {}", daemon.local)?;
+    io::stdout().flush()?;
+    daemon.run(&AtomicBool::new(false))
+}
+
+pub fn ingest(store: &HomeStore, identity: &Identity, env: &Envelope) -> Result<(), P2pError> {
+    // A live frame cannot be made durable by wrapping it in an EnvelopePush.
+    if env.kind == KIND_LIVE_DATAGRAM {
+        return Err(CryptoError::SilentDrop.into());
+    }
+    let key = if env.sender == identity.peer_id {
+        identity.ed25519_pk
+    } else {
+        store
+            .get_peer(&env.sender)?
+            .ok_or(CryptoError::SilentDrop)?
+            .ed25519_pk
+    };
+    let mut wal = store.open_wal(&ChannelId(env.channel_id))?;
+    verify_and_append(&mut wal, env, &key)?;
+    Ok(())
+}
+
+struct Daemon {
+    cfg: DaemonConfig,
+    socket: UdpSocket,
+    local: SocketAddr,
+    store: HomeStore,
+    identity: Identity,
+    sessions: HashMap<u64, NoiseSession>,
+    router: RelayRouter,
+}
+
+impl Daemon {
+    fn bind(cfg: DaemonConfig) -> Result<Self, P2pError> {
+        let socket = UdpSocket::bind(&cfg.udp_addr)?;
+        socket.set_read_timeout(Some(Duration::from_millis(25)))?;
+        let local = socket.local_addr()?;
+        let store = HomeStore::new(&cfg.home);
+        let (identity, _) = store.init_or_load()?;
+        store.upsert_peer(PeerRecord {
+            peer_id: identity.peer_id,
+            ed25519_pk: identity.ed25519_pk,
+            x25519_pk: identity.x25519_pk,
+            udp_addr: Some(local.to_string()),
+        })?;
+        atomic_write(&store.daemon_addr_path(), local.to_string().as_bytes())?;
+        Ok(Self {
+            cfg,
+            socket,
+            local,
+            store,
+            identity,
+            sessions: HashMap::new(),
+            router: RelayRouter::default(),
+        })
+    }
+
+    fn run(&mut self, quit: &AtomicBool) -> Result<(), P2pError> {
+        let mut buf = [0; 65536];
+        let interval = Duration::from_millis(self.cfg.sync_interval_ms.max(1));
+        self.sync()?;
+        let mut last = Instant::now();
+        while !quit.load(Ordering::Acquire) {
+            match self.socket.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    let packet = &buf[..n];
+                    if self.cfg.relay_mode && packet.first() == Some(&FRAME_RELAY_FORWARD) {
+                        if let Some((dest, bytes)) = self.router.route(src, packet) {
+                            let _ = self.socket.send_to(&bytes, dest);
+                        }
+                    } else {
+                        // A malformed or unauthenticated packet never triggers an error reply.
+                        let _ = self.receive(src, packet);
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionRefused
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if last.elapsed() >= interval {
+                self.sync()?;
+                last = Instant::now();
+            }
+        }
+        Ok(())
+    }
+
+    fn add_peer(&self, channel_id: ChannelId, name: String, peer: PeerId) -> Result<(), P2pError> {
+        let mut channel = self
+            .store
+            .get_channel(&channel_id)?
+            .unwrap_or(ChannelRecord {
+                channel_id,
+                name,
+                peers: vec![],
+                pending_invite: None,
+            });
+        if !channel.peers.contains(&peer) {
+            channel.peers.push(peer);
+            self.store.upsert_channel(channel)?;
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, src: SocketAddr, packet: &[u8]) -> Result<(), P2pError> {
+        let opened = open_incoming_packet(&self.identity, &mut self.sessions, packet)?;
+        let remote = src.to_string();
+        let key = opened.peer_x25519_pk;
+        let peer = opened.peer_id;
+        let mut advertised = None;
+        if let ProtoMsg::JoinAnnounce {
+            invite_token,
+            joiner_ed25519_pk,
+            joiner_x25519_pk,
+            udp_addr,
+            joiner_sig,
+        } = &opened.msg
+        {
+            let token = InviteToken::decode_and_verify(invite_token, unix_now_secs())?;
+            if token.inviter_peer_id() != self.identity.peer_id
+                || *joiner_ed25519_pk != opened.peer_ed25519_pk
+                || *joiner_x25519_pk != key
+                || !verify_join_announce(
+                    invite_token,
+                    joiner_ed25519_pk,
+                    joiner_x25519_pk,
+                    udp_addr,
+                    joiner_sig,
+                )
+            {
+                return Ok(());
+            }
+            let addr = if udp_addr.is_empty() {
+                &remote
+            } else {
+                udp_addr
+            };
+            self.store.upsert_peer(PeerRecord {
+                peer_id: peer,
+                ed25519_pk: opened.peer_ed25519_pk,
+                x25519_pk: key,
+                udp_addr: Some(addr.clone()),
+            })?;
+            let channel_id = ChannelId(token.channel_id);
+            self.add_peer(channel_id, token.channel_name, peer)?;
+            advertised = Some((channel_id, addr.clone()));
+        } else if !self
+            .store
+            .get_peer(&peer)?
+            .is_some_and(|p| p.ed25519_pk == opened.peer_ed25519_pk)
+        {
+            return Ok(());
+        }
+        if let Some(session) = opened.new_session {
+            if self.sessions.len() >= 1024 {
+                if let Some(id) = self.sessions.keys().next().copied() {
+                    self.sessions.remove(&id);
+                }
+            }
+            self.sessions.insert(session.session_id, session);
+        }
+        let reply = |msg: ProtoMsg| -> Result<(), P2pError> {
+            if let Some(id) = opened.via_relay_session {
+                send_0rtt_via_relay(&self.socket, &self.identity, &key, &remote, id, &msg)?;
+            } else {
+                send_0rtt(&self.socket, &self.identity, &key, &remote, &msg)?;
+            }
+            Ok(())
+        };
+        match opened.msg {
+            ProtoMsg::JoinAnnounce { .. } => {
+                if let Some((channel_id, addr)) = advertised {
+                    let wal = self.store.open_wal(&channel_id)?;
+                    let heads = ChannelDag::new(wal.envelopes()).heads();
+                    let msg = ProtoMsg::HaveHeads { channel_id, heads };
+                    if addr != remote {
+                        let _ = send_0rtt(&self.socket, &self.identity, &key, &addr, &msg);
+                    }
+                    reply(msg)?;
+                }
+            }
+            ProtoMsg::EnvelopePush(env) => {
+                ingest(&self.store, &self.identity, &env)?;
+                let id = ChannelId(env.channel_id);
+                self.add_peer(id, id.to_hex(), peer)?;
+            }
+            ProtoMsg::HaveHeads { channel_id, heads } => {
+                let wal = self.store.open_wal(&channel_id)?;
+                let dag = ChannelDag::new(wal.envelopes());
+                for env in dag.missing_for_remote(&heads) {
+                    reply(ProtoMsg::EnvelopePush(env))?;
+                }
+                let missing_ids = dag.unknown_remote_heads(&heads);
+                if !missing_ids.is_empty() {
+                    reply(ProtoMsg::WantEnvelopes {
+                        channel_id,
+                        missing_ids,
+                        have_heads: dag.heads(),
+                    })?;
+                }
+            }
+            ProtoMsg::WantEnvelopes {
+                channel_id,
+                have_heads,
+                ..
+            } => {
+                let wal = self.store.open_wal(&channel_id)?;
+                for env in ChannelDag::new(wal.envelopes()).missing_for_remote(&have_heads) {
+                    reply(ProtoMsg::EnvelopePush(env))?;
+                }
+            }
+            ProtoMsg::HolePunchProbe { nonce } => reply(ProtoMsg::HolePunchAck {
+                nonce,
+                observed_addr: remote.clone(),
+            })?,
+            ProtoMsg::HolePunchAck { .. } => {}
+            ProtoMsg::LiveDatagram(_) => {}
+        }
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<(), P2pError> {
+        for channel in self.store.load_channels()? {
+            let channel_id = channel.channel_id;
+            let wal = self.store.open_wal(&channel_id)?;
+            let heads = ChannelDag::new(wal.envelopes()).heads();
+            let msg = ProtoMsg::HaveHeads { channel_id, heads };
+            for id in channel.peers {
+                if id == self.identity.peer_id {
+                    continue;
+                }
+                let Some(peer) = self.store.get_peer(&id)? else {
+                    continue;
+                };
+                let Some(dest) = peer.udp_addr else { continue };
+                // Both endpoints can derive the same rotating opaque route without
+                // disclosing either public key to the relay.
+                let route = self.cfg.relay_addr.as_ref().map(|relay| {
+                    let shared = crate::crypto::x25519(&self.identity.x25519_sk, &peer.x25519_pk);
+                    let epoch = unix_now_secs() / 300;
+                    let digest = crate::crypto::blake3_keyed_hash(
+                        &shared,
+                        &[b"hello-relay-v1".as_slice(), &epoch.to_le_bytes()].concat(),
+                    );
+                    (relay, u64::from_le_bytes(digest[..8].try_into().unwrap()))
+                });
+                let send = |m: &ProtoMsg| {
+                    let _ = send_0rtt(&self.socket, &self.identity, &peer.x25519_pk, &dest, m);
+                    if let Some((relay, session_id)) = route {
+                        let _ = send_0rtt_via_relay(
+                            &self.socket,
+                            &self.identity,
+                            &peer.x25519_pk,
+                            relay,
+                            session_id,
+                            m,
+                        );
+                    }
+                };
+                if let Some(token) = &channel.pending_invite {
+                    send(&sign_join_announce(
+                        &self.identity,
+                        token.clone(),
+                        self.local.to_string(),
+                    ));
+                }
+                send(&msg);
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,1269 @@
+pub use aead::{chacha20_poly1305_open, chacha20_poly1305_seal};
+
+mod aead {
+    use super::{ct_eq, CryptoError};
+    use std::convert::TryInto;
+
+    fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        for (left, right) in [(16, 12), (8, 7)] {
+            s[a] = s[a].wrapping_add(s[b]);
+            s[d] = (s[d] ^ s[a]).rotate_left(left);
+            s[c] = s[c].wrapping_add(s[d]);
+            s[b] = (s[b] ^ s[c]).rotate_left(right);
+        }
+    }
+
+    fn block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
+        let mut initial = [0u32; 16];
+        initial[..4].copy_from_slice(&[0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
+        for (word, bytes) in initial[4..12].iter_mut().zip(key.chunks_exact(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        initial[12] = counter;
+        for (word, bytes) in initial[13..].iter_mut().zip(nonce.chunks_exact(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        let mut s = initial;
+        for _ in 0..10 {
+            for i in 0..4 {
+                quarter(&mut s, i, 4 + i, 8 + i, 12 + i);
+            }
+            for i in 0..4 {
+                quarter(
+                    &mut s,
+                    i,
+                    4 + (i + 1) % 4,
+                    8 + (i + 2) % 4,
+                    12 + (i + 3) % 4,
+                );
+            }
+        }
+        let mut out = [0u8; 64];
+        for (i, bytes) in out.chunks_exact_mut(4).enumerate() {
+            bytes.copy_from_slice(&s[i].wrapping_add(initial[i]).to_le_bytes());
+        }
+        out
+    }
+
+    fn crypt(key: &[u8; 32], nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
+        assert!(data.len() as u64 <= 64 * u32::MAX as u64);
+        let mut out = data.to_vec();
+        for (i, part) in out.chunks_mut(64).enumerate() {
+            let stream = block(key, nonce, i as u32 + 1);
+            for (byte, mask) in part.iter_mut().zip(stream.iter()) {
+                *byte ^= *mask;
+            }
+        }
+        out
+    }
+
+    const MASK: u64 = (1 << 26) - 1;
+
+    // Poly1305 in radix 2^26. Each product fits in 64 bits, including
+    // the factor of five from folding 2^130 back into the low limb.
+    fn carry(h: &mut [u64; 5]) -> u64 {
+        for i in 0..4 {
+            h[i + 1] += h[i] >> 26;
+            h[i] &= MASK;
+        }
+        let overflow = h[4] >> 26;
+        h[4] &= MASK;
+        overflow
+    }
+
+    fn tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+        let k = block(key, nonce, 0);
+        let clamped = u128::from_le_bytes(k[..16].try_into().unwrap())
+            & 0x0ffffffc_0ffffffc_0ffffffc_0fffffff;
+        let s = u128::from_le_bytes(k[16..32].try_into().unwrap());
+        let mut r = [0u64; 5];
+        for i in 0..5 {
+            r[i] = (clamped >> (26 * i)) as u64 & MASK;
+        }
+
+        let mut h = [0u64; 5];
+        let mut lengths = [0u8; 16];
+        lengths[..8].copy_from_slice(&(aad.len() as u64).to_le_bytes());
+        lengths[8..].copy_from_slice(&(ciphertext.len() as u64).to_le_bytes());
+        for part in aad
+            .chunks(16)
+            .chain(ciphertext.chunks(16))
+            .chain(lengths.chunks(16))
+        {
+            // RFC 8439 pads both fields before Poly1305 appends its high bit.
+            let mut padded = [0u8; 16];
+            padded[..part.len()].copy_from_slice(part);
+            let n = u128::from_le_bytes(padded);
+            for i in 0..5 {
+                h[i] += (n >> (26 * i)) as u64 & MASK;
+            }
+            h[4] += 1 << 24;
+            let mut product = [0u64; 5];
+            for i in 0..5 {
+                for j in 0..5 {
+                    let fold = if i + j >= 5 { 5 } else { 1 };
+                    product[(i + j) % 5] += h[i] * r[j] * fold;
+                }
+            }
+            h = product;
+            let high = carry(&mut h);
+            h[0] += 5 * high;
+        }
+        for _ in 0..2 {
+            let high = carry(&mut h);
+            h[0] += 5 * high;
+        }
+        // h >= 2^130 - 5 iff adding five overflows the top limb.
+        let mut reduced = h;
+        reduced[0] += 5;
+        let select = 0u64.wrapping_sub(carry(&mut reduced));
+        let mut low = 0u128;
+        for i in 0..5 {
+            let limb = (h[i] & !select) | (reduced[i] & select);
+            low |= (limb as u128) << (26 * i);
+        }
+        low.wrapping_add(s).to_le_bytes()
+    }
+
+    /// RFC 8439 ciphertext followed by the 16-byte authenticator.
+    /// Never reuse a nonce with the same key.
+    pub fn chacha20_poly1305_seal(
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let mut ciphertext = crypt(key, nonce, plaintext);
+        let mac = tag(key, nonce, aad, &ciphertext);
+        ciphertext.extend_from_slice(&mac);
+        ciphertext
+    }
+
+    pub fn chacha20_poly1305_open(
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let len = sealed
+            .len()
+            .checked_sub(16)
+            .ok_or(CryptoError::AeadFailed)?;
+        if len as u64 > 64 * u32::MAX as u64 {
+            return Err(CryptoError::AeadFailed);
+        }
+        let (ciphertext, mac) = sealed.split_at(len);
+        if !ct_eq(&tag(key, nonce, aad, ciphertext), mac) {
+            return Err(CryptoError::AeadFailed);
+        }
+        Ok(crypt(key, nonce, ciphertext))
+    }
+}
+use std::convert::TryInto;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CryptoError {
+    InvalidHex,
+    InvalidLength,
+    InvalidSignature,
+    InvalidKey,
+    AeadFailed,
+    SilentDrop,
+    RngFailed(String),
+}
+impl std::fmt::Display for CryptoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RngFailed(s) => write!(f, "Random generation failed: {}", s),
+            other => write!(f, "{:?}", other),
+        }
+    }
+}
+impl std::error::Error for CryptoError {}
+
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b) {
+        diff |= std::hint::black_box(x ^ y)
+    }
+    diff == 0
+}
+pub fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        write!(out, "{:02x}", b).unwrap()
+    }
+    out
+}
+pub fn from_hex(s: &str) -> Result<Vec<u8>, CryptoError> {
+    if s.len() % 2 != 0 {
+        return Err(CryptoError::InvalidLength);
+    }
+    let digit = |b: u8| (b as char).to_digit(16).ok_or(CryptoError::InvalidHex);
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|p| Ok((digit(p[0])? * 16 + digit(p[1])?) as u8))
+        .collect()
+}
+pub fn from_hex_32(s: &str) -> Result<[u8; 32], CryptoError> {
+    from_hex(s)?
+        .try_into()
+        .map_err(|_| CryptoError::InvalidLength)
+}
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+pub fn b64url_encode(data: &[u8]) -> String {
+    let mut s = String::new();
+    let (mut acc, mut bits) = (0u16, 0);
+    for &b in data {
+        acc = (acc << 8) | b as u16;
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            s.push(B64[((acc >> bits) & 63) as usize] as char)
+        }
+    }
+    if bits > 0 {
+        s.push(B64[((acc << (6 - bits)) & 63) as usize] as char)
+    }
+    s
+}
+pub fn b64url_decode(s: &str) -> Result<Vec<u8>, CryptoError> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u16, 0);
+    for b in s.bytes() {
+        let v = B64
+            .iter()
+            .position(|&c| c == b)
+            .ok_or(CryptoError::InvalidLength)?;
+        acc = (acc << 6) | v as u16;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8)
+        }
+    }
+    if bits >= 6 || acc & ((1 << bits) - 1) != 0 {
+        return Err(CryptoError::InvalidLength);
+    }
+    Ok(out)
+}
+
+/// On non-Unix platforms RandomState provides no guaranteed cryptographic entropy.
+pub fn csprng_bytes<const N: usize>() -> Result<[u8; N], CryptoError> {
+    use std::{
+        collections::hash_map::RandomState,
+        hash::{BuildHasher, Hasher},
+        sync::atomic::{AtomicU64, Ordering},
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let start = Instant::now();
+    let mut seed = Vec::new();
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        seed.resize(32, 0);
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut seed))
+            .map_err(|e| CryptoError::RngFailed(e.to_string()))?;
+    }
+    for i in 0..16 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        seed.extend(h.finish().to_le_bytes());
+    }
+    seed.extend(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_le_bytes(),
+    );
+    seed.extend(start.elapsed().as_nanos().to_le_bytes());
+    seed.extend(std::process::id().to_le_bytes());
+    seed.extend(COUNT.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let mut out = [0; N];
+    blake3_xof(&seed, &mut out);
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PeerId(pub [u8; 32]);
+impl PeerId {
+    pub fn from_ed25519_pk(pk: &[u8; 32]) -> Self {
+        Self(blake3_hash(pk))
+    }
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+    pub fn to_hex(&self) -> String {
+        to_hex(&self.0)
+    }
+    pub fn from_hex(s: &str) -> Result<Self, CryptoError> {
+        from_hex_32(s).map(Self)
+    }
+}
+#[derive(Clone)]
+pub struct Identity {
+    pub seed: [u8; 32],
+    pub ed25519_pk: [u8; 32],
+    pub x25519_sk: [u8; 32],
+    pub x25519_pk: [u8; 32],
+    pub peer_id: PeerId,
+}
+impl Identity {
+    pub fn generate() -> Result<Self, CryptoError> {
+        Ok(Self::from_seed(csprng_bytes()?))
+    }
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let mut sk = blake3_derive_key("hello-x25519-static-v1", &seed);
+        sk[0] &= 248;
+        sk[31] = (sk[31] & 127) | 64;
+        let pk = ed25519_public_key(&seed);
+        Self {
+            seed,
+            ed25519_pk: pk,
+            x25519_sk: sk,
+            x25519_pk: x25519_base(&sk),
+            peer_id: PeerId::from_ed25519_pk(&pk),
+        }
+    }
+    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
+        ed25519_sign(&self.seed, msg)
+    }
+}
+
+pub use hashes::*;
+mod hashes {
+    use std::convert::TryInto;
+    const SHA_IV: [u64; 8] = [
+        0x6a09e667f3bcc908,
+        0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,
+        0xa54ff53a5f1d36f1,
+        0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,
+        0x1f83d9abfb41bd6b,
+        0x5be0cd19137e2179,
+    ];
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0xfc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x6ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x6f067aa72176fba,
+        0xa637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817,
+    ];
+
+    fn sha_block(state: &mut [u64; 8], block: &[u8]) {
+        let mut w = [0u64; 80];
+        for (word, bytes) in w.iter_mut().zip(block.chunks_exact(8)) {
+            *word = u64::from_be_bytes(bytes.try_into().unwrap());
+        }
+        for t in 16..80 {
+            let x = w[t - 15];
+            let y = w[t - 2];
+            let s0 = x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7);
+            let s1 = y.rotate_right(19) ^ y.rotate_right(61) ^ (y >> 6);
+            w[t] = w[t - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[t - 7])
+                .wrapping_add(s1);
+        }
+        let mut v = *state;
+        for t in 0..80 {
+            let [a, b, c, d, e, f, g, h] = v;
+            let sum1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let sum0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let t1 = h
+                .wrapping_add(sum1)
+                .wrapping_add((e & f) ^ (!e & g))
+                .wrapping_add(K[t])
+                .wrapping_add(w[t]);
+            let t2 = sum0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            v = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+        }
+        for i in 0..8 {
+            state[i] = state[i].wrapping_add(v[i]);
+        }
+    }
+
+    pub fn sha512(input: &[u8]) -> [u8; 64] {
+        let mut state = SHA_IV;
+        let mut chunks = input.chunks_exact(128);
+        for block in &mut chunks {
+            sha_block(&mut state, block);
+        }
+        let tail = chunks.remainder();
+        let mut pad = [0; 256];
+        let end = if tail.len() < 112 { 128 } else { 256 };
+        pad[..tail.len()].copy_from_slice(tail);
+        pad[tail.len()] = 0x80;
+        pad[end - 16..end].copy_from_slice(&((input.len() as u128) * 8).to_be_bytes());
+        for block in pad[..end].chunks_exact(128) {
+            sha_block(&mut state, block);
+        }
+        let mut digest = [0; 64];
+        for i in 0..8 {
+            digest[8 * i..8 * i + 8].copy_from_slice(&state[i].to_be_bytes());
+        }
+        digest
+    }
+
+    type Cv = [u32; 8];
+    const IV: Cv = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    const CHUNK_START: u32 = 1;
+    const CHUNK_END: u32 = 2;
+    const PARENT: u32 = 4;
+    const ROOT: u32 = 8;
+    const KEYED_HASH: u32 = 16;
+    const DERIVE_KEY_CONTEXT: u32 = 32;
+    const DERIVE_KEY_MATERIAL: u32 = 64;
+    const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+    struct Output {
+        cv: Cv,
+        block: [u32; 16],
+        count: u64,
+        len: u32,
+        flags: u32,
+    }
+
+    fn g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+        for (word, r, s) in [(x, 16, 12), (y, 8, 7)] {
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(word);
+            v[d] = (v[d] ^ v[a]).rotate_right(r);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(s);
+        }
+    }
+
+    impl Output {
+        fn compress(&self) -> [u32; 16] {
+            let mut v = [0; 16];
+            v[..8].copy_from_slice(&self.cv);
+            v[8..12].copy_from_slice(&IV[..4]);
+            v[12..].copy_from_slice(&[
+                self.count as u32,
+                (self.count >> 32) as u32,
+                self.len,
+                self.flags,
+            ]);
+            let mut m = self.block;
+            for _ in 0..7 {
+                for i in 0..4 {
+                    g(&mut v, i, i + 4, i + 8, i + 12, m[i * 2], m[i * 2 + 1]);
+                }
+                for i in 0..4 {
+                    g(
+                        &mut v,
+                        i,
+                        4 + (i + 1) % 4,
+                        8 + (i + 2) % 4,
+                        12 + (i + 3) % 4,
+                        m[8 + i * 2],
+                        m[9 + i * 2],
+                    );
+                }
+                m = MSG_PERMUTATION.map(|j| m[j]);
+            }
+            for i in 0..8 {
+                v[i] ^= v[i + 8];
+                v[i + 8] ^= self.cv[i];
+            }
+            v
+        }
+
+        fn chaining_value(&self) -> Cv {
+            self.compress()[..8].try_into().unwrap()
+        }
+
+        fn root(mut self, out: &mut [u8]) {
+            self.flags |= ROOT;
+            for (counter, chunk) in out.chunks_mut(64).enumerate() {
+                self.count = counter as u64;
+                for (dst, word) in chunk.chunks_mut(4).zip(self.compress()) {
+                    dst.copy_from_slice(&word.to_le_bytes()[..dst.len()]);
+                }
+            }
+        }
+    }
+
+    fn words<const N: usize>(bytes: &[u8]) -> [u32; N] {
+        let mut out = [0; N];
+        for (dst, src) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+            *dst = u32::from_le_bytes(src.try_into().unwrap());
+        }
+        out
+    }
+
+    // Split at the largest complete left subtree strictly shorter than the input.
+    // Retain the final compression inputs until the root flag is known.
+    fn tree(mut input: &[u8], count: u64, key: Cv, mode: u32) -> Output {
+        if input.len() > 1024 {
+            let split = input.len().next_power_of_two() / 2;
+            let mut block = [0; 16];
+            block[..8].copy_from_slice(&tree(&input[..split], count, key, mode).chaining_value());
+            block[8..].copy_from_slice(
+                &tree(&input[split..], count + (split / 1024) as u64, key, mode).chaining_value(),
+            );
+            return Output {
+                cv: key,
+                block,
+                count: 0,
+                len: 64,
+                flags: mode | PARENT,
+            };
+        }
+        let mut cv = key;
+        let mut flags = mode | CHUNK_START;
+        while input.len() > 64 {
+            cv = Output {
+                cv,
+                block: words(&input[..64]),
+                count,
+                len: 64,
+                flags,
+            }
+            .chaining_value();
+            flags = mode;
+            input = &input[64..];
+        }
+        let mut tail = [0; 64];
+        tail[..input.len()].copy_from_slice(input);
+        Output {
+            cv,
+            block: words(&tail),
+            count,
+            len: input.len() as u32,
+            flags: flags | CHUNK_END,
+        }
+    }
+
+    fn digest(input: &[u8], key: Cv, mode: u32) -> [u8; 32] {
+        let mut out = [0; 32];
+        tree(input, 0, key, mode).root(&mut out);
+        out
+    }
+
+    pub fn blake3_hash(input: &[u8]) -> [u8; 32] {
+        digest(input, IV, 0)
+    }
+
+    pub fn blake3_xof(input: &[u8], out: &mut [u8]) {
+        tree(input, 0, IV, 0).root(out);
+    }
+
+    pub fn blake3_keyed_hash(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
+        digest(input, words(key), KEYED_HASH)
+    }
+
+    pub fn blake3_derive_key(context: &str, input: &[u8]) -> [u8; 32] {
+        let key = digest(context.as_bytes(), IV, DERIVE_KEY_CONTEXT);
+        digest(input, words(&key), DERIVE_KEY_MATERIAL)
+    }
+}
+
+#[cfg(test)]
+mod vectors {
+    use super::*;
+    fn bytes<const N: usize>(s: &str) -> [u8; N] {
+        std::convert::TryInto::try_into(from_hex(s).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn blake3_vectors() {
+        assert_eq!(
+            blake3_hash(b""),
+            bytes::<32>("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+        );
+        assert_eq!(
+            blake3_hash(b"abc"),
+            bytes::<32>("6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")
+        );
+        let m: Vec<_> = (0..2048).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            blake3_hash(&m),
+            bytes::<32>("e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a")
+        );
+        assert_eq!(
+            blake3_keyed_hash(b"whats the Elvish word for friend", &m),
+            bytes::<32>("879cf1fa2ea0e79126cb1063617a05b6ad9d0b696d0d757cf053439f60a99dd1")
+        );
+        assert_eq!(
+            blake3_derive_key("BLAKE3 2019-12-27 16:29:52 test vectors context", &m),
+            bytes::<32>("7b2945cb4fef70885cc5d78a87bf6f6207dd901ff239201351ffac04e1088a23")
+        );
+    }
+
+    #[test]
+    fn sha512_vectors() {
+        assert_eq!(sha512(b""), bytes::<64>("cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"));
+        assert_eq!(sha512(b"abc"), bytes::<64>("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"));
+    }
+
+    #[test]
+    fn rfc7748() {
+        let k = bytes("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+        let u = bytes("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+        assert_eq!(
+            x25519(&k, &u),
+            bytes::<32>("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+        );
+        let a = bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let b = bytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        let ap = x25519_base(&a);
+        let bp = x25519_base(&b);
+        assert_eq!(
+            ap,
+            bytes::<32>("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+        );
+        assert_eq!(
+            bp,
+            bytes::<32>("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+        );
+        assert_eq!(x25519(&a, &bp), x25519(&b, &ap));
+        assert_eq!(
+            x25519(&a, &bp),
+            bytes::<32>("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+        );
+    }
+
+    #[test]
+    fn rfc8032() {
+        for (seed,pk,msg,sig) in [
+            ("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "", "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"),
+            ("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72", "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"),
+            ("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82", "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"),
+        ] {
+            let seed = bytes(seed);
+            let pk = bytes::<32>(pk);
+            let mut msg = from_hex(msg).unwrap();
+            let sig = bytes::<64>(sig);
+            assert_eq!(ed25519_public_key(&seed),pk);
+            assert_eq!(ed25519_sign(&seed,&msg),sig);
+            assert!(ed25519_verify(&pk,&msg,&sig));
+            assert!(!ed25519_verify(&[255;32],&msg,&sig));
+            let mut bad = sig;
+            bad[0] ^= 1;
+            assert!(!ed25519_verify(&pk,&msg,&bad));
+            bad = sig;
+            bad[32] ^= 1;
+            assert!(!ed25519_verify(&pk,&msg,&bad));
+            // S + L would verify if the decoder reduced noncanonical scalars.
+            bad = sig;
+            let mut carry = 0u16;
+            for (v,l) in bad[32..].iter_mut().zip(from_hex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010").unwrap()) {
+                carry += *v as u16 + l as u16;
+                *v = carry as u8;
+                carry >>= 8;
+            }
+            assert!(!ed25519_verify(&pk,&msg,&bad));
+            if msg.is_empty() { msg.push(1); } else { msg[0] ^= 1; }
+            assert!(!ed25519_verify(&pk,&msg,&sig));
+        }
+    }
+
+    #[test]
+    fn rfc8439() {
+        let key = bytes("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+        let nonce = bytes("070000004041424344454647");
+        let aad = bytes::<12>("50515253c0c1c2c3c4c5c6c7");
+        let msg = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let mut sealed = chacha20_poly1305_seal(&key, &nonce, &aad, msg);
+        assert_eq!(
+            sealed,
+            from_hex(concat!(
+                "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6",
+                "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36",
+                "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc",
+                "3ff4def08e4b7a9de576d26586cec64b6116",
+                "1ae10b594f09e26a7e902ecbd0600691"
+            ))
+            .unwrap()
+        );
+        assert_eq!(
+            chacha20_poly1305_open(&key, &nonce, &aad, &sealed)
+                .unwrap()
+                .as_slice(),
+            msg
+        );
+        for i in [0, msg.len()] {
+            sealed[i] ^= 1;
+            assert!(chacha20_poly1305_open(&key, &nonce, &aad, &sealed).is_err());
+            sealed[i] ^= 1;
+        }
+    }
+}
+fn dh(sk: &[u8; 32], pk: &[u8; 32]) -> Result<[u8; 32], CryptoError> {
+    let x = x25519(sk, pk);
+    if ct_eq(&x, &[0; 32]) {
+        Err(CryptoError::SilentDrop)
+    } else {
+        Ok(x)
+    }
+}
+fn header(e: &[u8; 32], r: &[u8; 32]) -> Vec<u8> {
+    [b"hello-ik-v1".as_slice(), e, r].concat()
+}
+fn session(secret: &[u8; 32], packet: &[u8], x: [u8; 32], ed: Option<[u8; 32]>) -> NoiseSession {
+    let root = blake3_keyed_hash(secret, &blake3_hash(packet));
+    let forward = blake3_keyed_hash(&root, b"initiator to responder");
+    let reverse = blake3_keyed_hash(&root, b"responder to initiator");
+    let (send_key, recv_key) = if ed.is_some() {
+        (reverse, forward)
+    } else {
+        (forward, reverse)
+    };
+    NoiseSession {
+        session_id: u64::from_le_bytes(blake3_keyed_hash(&root, b"id")[..8].try_into().unwrap()),
+        peer_id: ed
+            .as_ref()
+            .map(PeerId::from_ed25519_pk)
+            .unwrap_or(PeerId([0; 32])),
+        peer_ed25519_pk: ed.unwrap_or([0; 32]),
+        peer_x25519_pk: x,
+        send_key,
+        recv_key,
+        send_nonce: 0,
+        recv_nonce: 0,
+        recv_bitmap: 0,
+    }
+}
+
+pub struct NoiseSession {
+    pub session_id: u64,
+    /// Unknown on the initiator until the responder signing key is learned.
+    pub peer_id: PeerId,
+    pub peer_ed25519_pk: [u8; 32],
+    pub peer_x25519_pk: [u8; 32],
+    pub send_key: [u8; 32],
+    pub recv_key: [u8; 32],
+    pub send_nonce: u64,
+    /// One past the highest authenticated nonce. Bit zero marks that nonce.
+    pub recv_nonce: u64,
+    recv_bitmap: u64,
+}
+fn transport_nonce(n: u64) -> [u8; 12] {
+    let mut out = [0; 12];
+    out[4..].copy_from_slice(&n.to_le_bytes());
+    out
+}
+impl NoiseSession {
+    /// Establish a fresh session before the send counter reaches u64::MAX.
+    pub fn seal_transport(&mut self, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let n = self.send_nonce;
+        self.send_nonce = n.checked_add(1).expect("transport nonce exhausted");
+        let mut frame = self.session_id.to_le_bytes().to_vec();
+        frame.extend(n.to_le_bytes());
+        let auth = [frame.as_slice(), aad].concat();
+        frame.extend(chacha20_poly1305_seal(
+            &self.send_key,
+            &transport_nonce(n),
+            &auth,
+            plaintext,
+        ));
+        frame
+    }
+    pub fn open_transport(&mut self, aad: &[u8], frame: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if frame.len() < 32 || frame[..8] != self.session_id.to_le_bytes() {
+            return Err(CryptoError::SilentDrop);
+        }
+        let n = u64::from_le_bytes(frame[8..16].try_into().unwrap());
+        let next = n.checked_add(1).ok_or(CryptoError::SilentDrop)?;
+        let age = self.recv_nonce.saturating_sub(next);
+        if age >= 64 || (next <= self.recv_nonce && self.recv_bitmap & (1 << age) != 0) {
+            return Err(CryptoError::SilentDrop);
+        }
+        let auth = [&frame[..16], aad].concat();
+        let plaintext =
+            chacha20_poly1305_open(&self.recv_key, &transport_nonce(n), &auth, &frame[16..])
+                .map_err(|_| CryptoError::SilentDrop)?;
+        if next > self.recv_nonce {
+            let advance = next - self.recv_nonce;
+            self.recv_bitmap = if advance >= 64 { 0 } else { self.recv_bitmap << advance };
+            self.recv_nonce = next;
+        }
+        self.recv_bitmap |= 1 << age;
+        Ok(plaintext)
+    }
+}
+pub struct NoiseIkOpened {
+    pub initiator_peer_id: PeerId,
+    pub initiator_ed25519_pk: [u8; 32],
+    pub initiator_x25519_pk: [u8; 32],
+    pub payload: Vec<u8>,
+    pub session: NoiseSession,
+}
+#[cfg(test)]
+mod noise_tests {
+    use super::*;
+    fn exchange(tx: &mut NoiseSession, rx: &mut NoiseSession) {
+        let mut f = tx.seal_transport(b"aad", b"data");
+        for i in [0, 8, 16, 35] {
+            f[i] ^= 1;
+            assert_eq!(rx.open_transport(b"aad", &f), Err(CryptoError::SilentDrop));
+            f[i] ^= 1;
+        }
+        assert_eq!(rx.open_transport(b"bad", &f), Err(CryptoError::SilentDrop));
+        assert_eq!(rx.open_transport(b"aad", &f).unwrap(), b"data");
+        assert_eq!(rx.open_transport(b"aad", &f), Err(CryptoError::SilentDrop));
+    }
+    #[test]
+    fn transport_replay_window() {
+        let mut tx = session(&[1; 32], b"test", [2; 32], None);
+        let mut rx = session(&[1; 32], b"test", [3; 32], Some([4; 32]));
+        let frames: Vec<_> = (0..=70).map(|i| tx.seal_transport(b"", &[i])).collect();
+        for i in [0, 2, 1, 5] {
+            assert_eq!(rx.open_transport(b"", &frames[i]).unwrap(), [i as u8]);
+        }
+        let mut forged = frames[70].clone();
+        forged[16] ^= 1;
+        for frame in [&forged, &frames[1], &frames[2]] {
+            assert_eq!(rx.open_transport(b"", frame), Err(CryptoError::SilentDrop));
+        }
+        assert_eq!(rx.open_transport(b"", &frames[3]).unwrap(), [3]);
+        assert_eq!(rx.open_transport(b"", &frames[70]).unwrap(), [70]);
+        assert_eq!(rx.open_transport(b"", &frames[7]).unwrap(), [7]);
+        assert_eq!(rx.open_transport(b"", &frames[6]), Err(CryptoError::SilentDrop));
+    }
+    #[test]
+    fn round_trip() {
+        let a = Identity::from_seed([1; 32]);
+        let b = Identity::from_seed([2; 32]);
+        let (mut packet, mut tx) = noise_ik_seal_0rtt(&a, &b.x25519_pk, b"hello").unwrap();
+        let opened = noise_ik_open_0rtt(&b, &packet).unwrap();
+        assert_eq!(opened.payload, b"hello");
+        assert_eq!(opened.initiator_peer_id, a.peer_id);
+        assert_eq!(opened.initiator_x25519_pk, a.x25519_pk);
+        assert_eq!(opened.initiator_ed25519_pk, a.ed25519_pk);
+        let mut rx = opened.session;
+        assert_eq!(tx.session_id, rx.session_id);
+        assert_eq!(tx.send_key, rx.recv_key);
+        for i in [0, 32, packet.len() - 1] {
+            packet[i] ^= 1;
+            assert!(matches!(
+                noise_ik_open_0rtt(&b, &packet),
+                Err(CryptoError::SilentDrop)
+            ));
+            packet[i] ^= 1;
+        }
+        exchange(&mut tx, &mut rx);
+        exchange(&mut rx, &mut tx);
+        exchange(&mut tx, &mut rx);
+    }
+}
+
+/// Custom IK first flight: ephemeral key, sealed signed static keys, sealed payload.
+/// The initiator knows only the responder DH key. Peer ID and signing key are zero.
+pub fn noise_ik_seal_0rtt(
+    initiator: &Identity,
+    responder_x25519_pk: &[u8; 32],
+    payload: &[u8],
+) -> Result<(Vec<u8>, NoiseSession), CryptoError> {
+    let r = responder_x25519_pk;
+    let sk = csprng_bytes()?;
+    let e = x25519_base(&sk);
+    let mut t = header(&e, r);
+    let k = blake3_keyed_hash(&dh(&sk, r)?, &t);
+    let mut id = initiator.x25519_pk.to_vec();
+    id.extend(initiator.ed25519_pk);
+    let sig = initiator.sign(&[t.as_slice(), &id].concat());
+    id.extend(sig);
+    let encrypted = chacha20_poly1305_seal(&k, &[0; 12], &t, &id);
+    t.extend(&encrypted);
+    let secret = blake3_keyed_hash(&k, &dh(&initiator.x25519_sk, r)?);
+    let mut packet = e.to_vec();
+    packet.extend(encrypted);
+    packet.extend(chacha20_poly1305_seal(&secret, &[0; 12], &t, payload));
+    let s = session(&secret, &packet, *r, None);
+    Ok((packet, s))
+}
+
+mod curve {
+    use super::{ct_eq, sha512};
+    type F = [i64; 16];
+    type P = [F; 4];
+    const Z: F = [0; 16];
+    const O: F = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const D: F = [
+        0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070, 0xe898, 0x7779, 0x4079,
+        0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203,
+    ];
+    const I: F = [
+        0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43, 0xd7a7, 0x3dfb, 0x0099,
+        0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83,
+    ];
+    const X: F = [
+        0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c, 0xdc5c, 0xfdd6, 0xe231,
+        0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169,
+    ];
+    const Y: F = [
+        0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+        0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+    ];
+    const L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ];
+
+    fn carry(a: &mut F) {
+        for i in 0..16 {
+            let c = a[i] >> 16;
+            a[i] &= 65535;
+            if i == 15 {
+                a[0] += 38 * c;
+            } else {
+                a[i + 1] += c;
+            }
+        }
+    }
+    fn swap(a: &mut F, b: &mut F, bit: u8) {
+        for i in 0..16 {
+            let t = -(bit as i64) & (a[i] ^ b[i]);
+            a[i] ^= t;
+            b[i] ^= t;
+        }
+    }
+    fn add(a: F, b: F) -> F {
+        std::array::from_fn(|i| a[i] + b[i])
+    }
+    fn sub(a: F, b: F) -> F {
+        std::array::from_fn(|i| a[i] - b[i])
+    }
+    fn mul(a: F, b: F) -> F {
+        let mut t = [0i64; 31];
+        for i in 0..16 {
+            for j in 0..16 {
+                t[i + j] += a[i] * b[j];
+            }
+        }
+        for i in 0..15 {
+            t[i] += 38 * t[i + 16];
+        }
+        let mut r: F = t[..16].try_into().unwrap();
+        carry(&mut r);
+        carry(&mut r);
+        r
+    }
+    fn sq(a: F) -> F {
+        mul(a, a)
+    }
+    fn inv(a: F) -> F {
+        let mut r = a;
+        for i in (0..=253).rev() {
+            r = sq(r);
+            if i != 2 && i != 4 {
+                r = mul(r, a);
+            }
+        }
+        r
+    }
+    fn pack(mut a: F) -> [u8; 32] {
+        for _ in 0..3 {
+            carry(&mut a);
+        }
+        for _ in 0..2 {
+            let mut m = Z;
+            m[0] = a[0] - 0xffed;
+            for i in 1..16 {
+                m[i] = a[i] - (if i == 15 { 0x7fff } else { 0xffff }) + (m[i - 1] >> 16);
+                m[i - 1] &= 65535;
+            }
+            let bit = 1 ^ ((m[15] >> 16) & 1) as u8;
+            m[15] &= 65535;
+            swap(&mut a, &mut m, bit);
+        }
+        std::array::from_fn(|i| (a[i / 2] >> (8 * (i % 2))) as u8)
+    }
+    fn unpack(b: &[u8; 32]) -> F {
+        let mut a: F = std::array::from_fn(|i| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) as i64);
+        a[15] &= 32767;
+        a
+    }
+    fn clamp(k: &mut [u8]) {
+        k[0] &= 248;
+        k[31] = (k[31] & 127) | 64;
+    }
+
+    pub fn x25519(sk: &[u8; 32], pk: &[u8; 32]) -> [u8; 32] {
+        let mut k = *sk;
+        clamp(&mut k);
+        let x = unpack(pk);
+        let (mut a, mut b, mut c, mut d) = (O, x, Z, O);
+        let mut a24 = Z;
+        a24[0] = 121665;
+        for i in (0..255).rev() {
+            let bit = (k[i / 8] >> (i % 8)) & 1;
+            swap(&mut a, &mut b, bit);
+            swap(&mut c, &mut d, bit);
+            let (p, q, r, s) = (add(a, c), sub(a, c), add(b, d), sub(b, d));
+            let (aa, bb, da, cb) = (sq(p), sq(q), mul(s, p), mul(r, q));
+            let e = sub(aa, bb);
+            a = mul(aa, bb);
+            c = mul(e, add(aa, mul(a24, e)));
+            b = sq(add(da, cb));
+            d = mul(x, sq(sub(da, cb)));
+            swap(&mut a, &mut b, bit);
+            swap(&mut c, &mut d, bit);
+        }
+        pack(mul(a, inv(c)))
+    }
+    pub fn x25519_base(sk: &[u8; 32]) -> [u8; 32] {
+        let mut b = [0; 32];
+        b[0] = 9;
+        x25519(sk, &b)
+    }
+
+    fn base() -> P {
+        [X, Y, O, mul(X, Y)]
+    }
+    fn plus(p: P, q: P) -> P {
+        let a = mul(sub(p[1], p[0]), sub(q[1], q[0]));
+        let b = mul(add(p[1], p[0]), add(q[1], q[0]));
+        let c = mul(mul(p[3], q[3]), add(D, D));
+        let z = mul(p[2], q[2]);
+        let d = add(z, z);
+        let (e, f, g, h) = (sub(b, a), sub(d, c), add(d, c), add(b, a));
+        [mul(e, f), mul(g, h), mul(f, g), mul(e, h)]
+    }
+    fn scale(mut q: P, k: &[u8]) -> P {
+        let mut p = [Z, O, O, Z];
+        for i in (0..256).rev() {
+            let bit = (k[i / 8] >> (i % 8)) & 1;
+            for j in 0..4 {
+                swap(&mut p[j], &mut q[j], bit);
+            }
+            q = plus(p, q);
+            p = plus(p, p);
+            for j in 0..4 {
+                swap(&mut p[j], &mut q[j], bit);
+            }
+        }
+        p
+    }
+    fn encode(p: P) -> [u8; 32] {
+        let iz = inv(p[2]);
+        let mut b = pack(mul(p[1], iz));
+        b[31] |= (pack(mul(p[0], iz))[0] & 1) << 7;
+        b
+    }
+    fn decode(b: &[u8; 32]) -> Option<P> {
+        let y = unpack(b);
+        let yy = sq(y);
+        let u = sub(yy, O);
+        let v = add(mul(D, yy), O);
+        let a = mul(u, inv(v));
+        // Raise a to (p+3)/8 = 2^252 - 2.
+        let mut x = a;
+        for _ in 0..250 {
+            x = mul(sq(x), a);
+        }
+        x = sq(x);
+        if pack(mul(sq(x), v)) != pack(u) {
+            x = mul(x, I);
+        }
+        if pack(mul(sq(x), v)) != pack(u) {
+            return None;
+        }
+        if pack(x)[0] & 1 != b[31] >> 7 {
+            x = sub(Z, x);
+        }
+        let p = [x, y, O, mul(x, y)];
+        if encode(p) != *b {
+            return None;
+        }
+        let id = pack(O);
+        if *b == id || encode(scale(p, &L)) != id {
+            return None;
+        }
+        Some(p)
+    }
+    fn reduce(mut x: [i64; 64]) -> [u8; 32] {
+        for i in (32..64).rev() {
+            let mut c = 0;
+            for j in i - 32..i - 12 {
+                x[j] += c - 16 * x[i] * L[j - (i - 32)] as i64;
+                c = (x[j] + 128) >> 8;
+                x[j] -= c << 8;
+            }
+            x[i - 12] += c;
+            x[i] = 0;
+        }
+        let mut c = 0;
+        let top = x[31] >> 4;
+        for j in 0..32 {
+            x[j] += c - top * L[j] as i64;
+            c = x[j] >> 8;
+            x[j] &= 255;
+        }
+        for j in 0..32 {
+            x[j] -= c * L[j] as i64;
+        }
+        let mut r = [0; 32];
+        for i in 0..32 {
+            x[i + 1] += x[i] >> 8;
+            r[i] = x[i] as u8;
+        }
+        r
+    }
+    fn hash_scalar(parts: &[&[u8]]) -> [u8; 32] {
+        reduce(sha512(&parts.concat()).map(i64::from))
+    }
+    pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
+        let mut h = sha512(seed);
+        clamp(&mut h);
+        encode(scale(base(), &h))
+    }
+    pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+        let mut h = sha512(seed);
+        clamp(&mut h);
+        let pk = encode(scale(base(), &h));
+        let r = hash_scalar(&[&h[32..], msg]);
+        let enc = encode(scale(base(), &r));
+        let k = hash_scalar(&[&enc, &pk, msg]);
+        let mut x = [0i64; 64];
+        for i in 0..32 {
+            x[i] += r[i] as i64;
+            for j in 0..32 {
+                x[i + j] += k[i] as i64 * h[j] as i64;
+            }
+        }
+        let mut sig = [0; 64];
+        sig[..32].copy_from_slice(&enc);
+        sig[32..].copy_from_slice(&reduce(x));
+        sig
+    }
+    pub fn ed25519_verify(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+        let s = &sig[32..];
+        if s.iter().rev().cmp(L.iter().rev()) != std::cmp::Ordering::Less {
+            return false;
+        }
+        let Some(a) = decode(pk) else {
+            return false;
+        };
+        let enc: &[u8; 32] = sig[..32].try_into().unwrap();
+        let Some(r) = decode(enc) else {
+            return false;
+        };
+        let k = hash_scalar(&[enc, pk, msg]);
+        ct_eq(&encode(scale(base(), s)), &encode(plus(r, scale(a, &k))))
+    }
+}
+pub use self::curve::*;
+/// Cache accepted session IDs before using 0-RTT data to prevent first-flight replay.
+pub fn noise_ik_open_0rtt(
+    responder: &Identity,
+    packet: &[u8],
+) -> Result<NoiseIkOpened, CryptoError> {
+    if packet.len() < 192 {
+        return Err(CryptoError::SilentDrop);
+    }
+    let e = packet[..32].try_into().unwrap();
+    let mut t = header(e, &responder.x25519_pk);
+    let k = blake3_keyed_hash(&dh(&responder.x25519_sk, e)?, &t);
+    let id = chacha20_poly1305_open(&k, &[0; 12], &t, &packet[32..176])
+        .map_err(|_| CryptoError::SilentDrop)?;
+    let x = id[..32].try_into().unwrap();
+    let ed = id[32..64].try_into().unwrap();
+    if !ed25519_verify(
+        &ed,
+        &[t.as_slice(), &id[..64]].concat(),
+        id[64..].try_into().unwrap(),
+    ) {
+        return Err(CryptoError::SilentDrop);
+    }
+    t.extend(&packet[32..176]);
+    let secret = blake3_keyed_hash(&k, &dh(&responder.x25519_sk, &x)?);
+    let payload = chacha20_poly1305_open(&secret, &[0; 12], &t, &packet[176..])
+        .map_err(|_| CryptoError::SilentDrop)?;
+    let session = session(&secret, packet, x, Some(ed));
+    Ok(NoiseIkOpened {
+        initiator_peer_id: session.peer_id,
+        initiator_ed25519_pk: ed,
+        initiator_x25519_pk: x,
+        payload,
+        session,
+    })
+}

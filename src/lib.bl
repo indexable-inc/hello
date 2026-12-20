@@ -1,0 +1,12 @@
+#![forbid(unsafe_code)]
+
+#[path = "crypto.bl"]
+pub mod crypto;
+#[path = "wal.bl"]
+pub mod wal;
+#[path = "channel.bl"]
+pub mod channel;
+#[path = "p2p.bl"]
+pub mod p2p;
+#[path = "daemon.bl"]
+pub mod daemon;

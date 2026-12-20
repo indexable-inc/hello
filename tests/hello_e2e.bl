@@ -1,0 +1,444 @@
+#![forbid(unsafe_code)]
+use hello::{
+    channel::HomeStore,
+    crypto::{noise_ik_seal_0rtt, Identity, PeerId},
+    p2p::{wrap_noise_0rtt, ProtoMsg},
+    wal::{ChannelId, ValId},
+};
+use std::{
+    fs,
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    net::UdpSocket,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+struct Home(PathBuf);
+struct Guard(Child);
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn drain(mut r: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut v = vec![];
+        r.read_to_end(&mut v).unwrap();
+        v
+    })
+}
+impl Guard {
+    fn finish(mut self, success: bool) -> Vec<u8> {
+        let out = drain(self.0.stdout.take().unwrap());
+        let err = drain(self.0.stderr.take().unwrap());
+        let t = Instant::now();
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                let e = err.join().unwrap();
+                assert_eq!(
+                    status.success(),
+                    success,
+                    "{status}: {}",
+                    String::from_utf8_lossy(&e)
+                );
+                return if success { out.join().unwrap() } else { e };
+            }
+            assert!(t.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+impl Home {
+    fn new() -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "hello-test-{}",
+            Identity::generate().unwrap().peer_id.to_hex()
+        ));
+        fs::create_dir(&p).unwrap();
+        Self(p)
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_hello"));
+        c.current_dir(&self.0)
+            .arg("--home")
+            .arg(&self.0)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+    fn run(&self, args: &[&str]) -> String {
+        String::from_utf8(Guard(self.cmd(args).spawn().unwrap()).finish(true))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+    fn daemon(&self) -> (Guard, String) {
+        let mut g = Guard(
+            self.cmd(&["daemon", "--udp", "127.0.0.1:0", "--sync-ms", "500"])
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        let mut reader = BufReader::new(g.0.stdout.take().unwrap());
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let _ = tx.send(line);
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        });
+        let line = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(line.starts_with("listening 127.0.0.1:"));
+        (g, line.trim()[10..].to_owned())
+    }
+    fn join(&self, a: &Home, addr: &str, ch: &str) -> Guard {
+        let token = a.run(&["invite", ch, "--addr", addr]);
+        self.run(&["init"]);
+        self.run(&["join", &token]);
+        self.daemon().0
+    }
+    fn pipe(&self, data: Vec<u8>) -> Guard {
+        let mut g = Guard(
+            self.cmd(&["pipe", "tunnel", "--stream", "7", "--timeout-ms", "20000"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut input = g.0.stdin.take().unwrap();
+        thread::spawn(move || {
+            let _ = input.write_all(&data);
+        });
+        g
+    }
+}
+#[test]
+fn e2e_init_persists_peer_id() {
+    let h = Home::new();
+    let id = h.run(&["init"]);
+    PeerId::from_hex(&id).unwrap();
+    assert_eq!(id, h.run(&["init"]));
+}
+#[test]
+fn e2e_two_peer_invite_join_send_and_restart_merkle_sync() {
+    let (a, b) = (Home::new(), Home::new());
+    let (_ad, addr) = a.daemon();
+    let bd = b.join(&a, &addr, "chat");
+    let watch = ["watch", "chat", "--once", "--json", "--timeout-ms", "5000"];
+    a.run(&["send", "chat", "hello-from-A"]);
+    let first = b.run(&watch);
+    assert_eq!(first.lines().count(), 1);
+    assert!(first.contains("hello-from-A"));
+    drop(bd);
+    let payloads = ["offline-msg-2", "offline-msg-3"];
+    let ids = payloads.map(|s| ValId::from_hex(&a.run(&["send", "chat", s])).unwrap());
+    let _restart = b.daemon().0;
+    // Check catch-up before watch can initiate its own sync.
+    let store = HomeStore::new(b.0.clone());
+    let id = store
+        .find_channel_by_name_or_id("chat")
+        .unwrap()
+        .unwrap()
+        .channel_id;
+    let t = Instant::now();
+    loop {
+        let wal = store.open_wal(&id).unwrap();
+        if ids.iter().all(|v| wal.contains(v)) {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(50));
+    }
+    let rest = b.run(&watch);
+    assert_eq!(rest.lines().count(), 2);
+    assert!(!rest.contains("hello-from-A"));
+    for s in payloads {
+        assert_eq!(rest.matches(s).count(), 1);
+    }
+}
+#[test]
+fn e2e_watch_exec_wakes_child_and_advances_cursor() {
+    let h = Home::new();
+    let sender = h.run(&["init"]);
+    h.run(&["join", "chat"]);
+    let ch = ChannelId::from_name_or_hex("chat").to_hex();
+    let msg = h.run(&["send", "chat", "hello\n"]);
+    let event = h.run(&["send", "chat", "wake\n", "--kind", "1"]);
+    #[cfg(unix)]
+    let cmd = r#"(echo "$HELLO_CHANNEL $HELLO_SENDER $HELLO_VALID $HELLO_KIND"; cat) >>marker"#;
+    #[cfg(windows)]
+    let cmd =
+        "(echo %HELLO_CHANNEL% %HELLO_SENDER% %HELLO_VALID% %HELLO_KIND%&findstr /r .*)>>marker";
+    let args = [
+        "watch",
+        "chat",
+        "--once",
+        "--timeout-ms",
+        "500",
+        "--exec",
+        cmd,
+    ];
+    h.run(&args);
+    let path = h.0.join("marker");
+    let contents = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        contents.replace("\r\n", "\n"),
+        format!("{ch} {sender} {msg} 0\nhello\n{ch} {sender} {event} 1\nwake\n")
+    );
+    h.run(&args);
+    assert_eq!(contents, fs::read_to_string(path).unwrap());
+}
+#[test]
+fn e2e_pipe_bidirectional_stream_frames() {
+    let (a, b) = (Home::new(), Home::new());
+    let (_ad, addr) = a.daemon();
+    let _bd = b.join(&a, &addr, "tunnel");
+    let payload = (0..=255u8).cycle().take(12617).collect::<Vec<_>>();
+    let reply = b"reply\0\xff\n".repeat(640);
+    let left = a.pipe(payload.clone());
+    let right = b.pipe(reply.clone());
+    assert_eq!(left.finish(true), reply);
+    assert_eq!(right.finish(true), payload);
+}
+#[test]
+fn e2e_silent_drop_and_wal_corruption_fail_closed() {
+    let a = Home::new();
+    let (mut daemon, addr) = a.daemon();
+    let store = HomeStore::new(a.0.clone());
+    let (id, _) = store.init_or_load().unwrap();
+    let stranger = Identity::generate().unwrap();
+    let probe = ProtoMsg::HolePunchProbe { nonce: 123 }.encode();
+    let seal = |who: &Identity| {
+        wrap_noise_0rtt(&noise_ik_seal_0rtt(who, &id.x25519_pk, &probe).unwrap().0)
+    };
+    let mut bad = seal(&id);
+    *bad.last_mut().unwrap() ^= 1;
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    for bytes in [stranger.ed25519_pk.to_vec(), seal(&stranger), bad] {
+        socket.send_to(&bytes, &addr).unwrap();
+        let err = socket.recv_from(&mut [0; 4096]).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut
+        ));
+        assert!(daemon.0.try_wait().unwrap().is_none());
+    }
+    drop(daemon);
+    a.run(&["join", "chat"]);
+    a.run(&["send", "chat", "hello"]);
+    let ch = store
+        .find_channel_by_name_or_id("chat")
+        .unwrap()
+        .unwrap()
+        .channel_id;
+    let path = a.0.join("channels").join(format!("{}.wal", ch.to_hex()));
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(path, bytes).unwrap();
+    let err = Guard(a.cmd(&["watch", "chat", "--once"]).spawn().unwrap()).finish(false);
+    assert!(String::from_utf8_lossy(&err)
+        .to_lowercase()
+        .contains("corrupt"));
+}
+
+#[test]
+fn e2e_ephemeral_voice_datagrams_zero_wal_subms() {
+    use hello::{
+        crypto::from_hex,
+        p2p::{open_incoming_packet, send_0rtt, send_transport},
+        wal::{LiveDatagram, MEDIA_PCM16},
+    };
+
+    let (a, b) = (Home::new(), Home::new());
+    let (ad, addr) = a.daemon();
+    let bd = b.join(&a, &addr, "voice");
+    let sa = HomeStore::new(a.0.clone());
+    let sb = HomeStore::new(b.0.clone());
+    let alice = sa.init_or_load().unwrap().0;
+    let bob = sb.init_or_load().unwrap().0;
+    let start = Instant::now();
+    while sa.get_peer(&bob.peer_id).unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(10), "join timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(sb.get_peer(&alice.peer_id).unwrap().is_some());
+    drop(bd);
+    drop(ad);
+
+    let channel = sa
+        .find_channel_by_name_or_id("voice")
+        .unwrap()
+        .unwrap()
+        .channel_id;
+    let wal_sizes = || {
+        [&a, &b].map(|h| {
+            let path =
+                h.0.join("channels")
+                    .join(format!("{}.wal", channel.to_hex()));
+            match fs::metadata(path) {
+                Ok(m) => Some(m.len()),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => panic!("{e}"),
+            }
+        })
+    };
+    let before = wal_sizes();
+    assert!(before.iter().all(|size| size.unwrap_or(0) == 0));
+
+    let mut receiver = Guard(
+        b.cmd(&[
+            "datagram",
+            "voice",
+            "--stream",
+            "42",
+            "--media",
+            "pcm16",
+            "--udp",
+            "127.0.0.1:0",
+            "--recv-only",
+            "--recv-count",
+            "16",
+            "--json",
+            "--timeout-ms",
+            "5000",
+        ])
+        .spawn()
+        .unwrap(),
+    );
+    let mut stderr = BufReader::new(receiver.0.stderr.as_mut().unwrap());
+    let mut ready = String::new();
+    stderr.read_line(&mut ready).unwrap();
+    let dest = ready.trim().strip_prefix("listening ").unwrap();
+    assert!(dest.starts_with("127.0.0.1:"));
+
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    let stranger = Identity::generate().unwrap();
+    let msg = ProtoMsg::LiveDatagram(LiveDatagram {
+        channel_id: channel.0,
+        stream_id: 42,
+        seq: 999,
+        pts_us: 1,
+        media_tag: MEDIA_PCM16,
+        payload: vec![0xaa; 640],
+    });
+    let seal = |id| {
+        wrap_noise_0rtt(
+            &noise_ik_seal_0rtt(id, &bob.x25519_pk, &msg.encode())
+                .unwrap()
+                .0,
+        )
+    };
+    let mut bad = seal(&alice);
+    *bad.last_mut().unwrap() ^= 1;
+    for packet in [stranger.ed25519_pk.to_vec(), seal(&stranger), bad] {
+        tx.send_to(&packet, dest).unwrap();
+    }
+    let mut buf = [0; 2048];
+    assert!(matches!(
+        tx.recv_from(&mut buf).unwrap_err().kind(),
+        ErrorKind::TimedOut | ErrorKind::WouldBlock
+    ));
+
+    let pcm: Vec<_> = (0..5120i16).flat_map(i16::to_le_bytes).collect();
+    let start = Instant::now();
+    let mut sender = Guard(
+        a.cmd(&[
+            "pipe",
+            "voice",
+            "--mode",
+            "ephemeral",
+            "--stream",
+            "42",
+            "--media",
+            "pcm16",
+            "--peer",
+            dest,
+            "--frame-bytes",
+            "640",
+            "--send-only",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
+    sender.0.stdin.take().unwrap().write_all(&pcm).unwrap();
+    assert!(sender.finish(true).is_empty());
+    let lines = String::from_utf8(receiver.finish(true)).unwrap();
+    eprintln!(
+        "16-frame CLI burst including process overhead {:?}",
+        start.elapsed()
+    );
+    assert_eq!(lines.lines().count(), 16);
+    let mut audio = Vec::new();
+    let mut previous = 0;
+    for (i, line) in lines.lines().enumerate() {
+        let fields: std::collections::HashMap<_, _> = line
+            .strip_prefix('{')
+            .unwrap()
+            .strip_suffix('}')
+            .unwrap()
+            .split(',')
+            .map(|pair| {
+                let (key, value) = pair.split_once(':').unwrap();
+                (key.trim().trim_matches('"'), value.trim().trim_matches('"'))
+            })
+            .collect();
+        assert_eq!(fields["kind"], "3");
+        assert_eq!(fields["channel_id"], channel.to_hex());
+        assert_eq!(fields["sender"], alice.peer_id.to_hex());
+        assert_eq!(fields["stream_id"], "42");
+        assert_eq!(fields["media_tag"], "1");
+        assert_eq!(fields["payload_len"], "640");
+        assert_eq!(fields["seq"], (i + 1).to_string());
+        let pts = fields["pts_us"].parse::<u64>().unwrap();
+        assert!(pts > previous);
+        previous = pts;
+        audio.extend(from_hex(fields["payload_hex"]).unwrap());
+    }
+    assert_eq!(audio, pcm);
+    assert_eq!(wal_sizes(), before);
+
+    // Measure actual socket delivery and authenticated decoding without process startup or DH.
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let addr = rx.local_addr().unwrap().to_string();
+    let mut session = send_0rtt(&tx, &alice, &bob.x25519_pk, &addr, &msg).unwrap();
+    let mut sessions = std::collections::HashMap::new();
+    let n = rx.recv_from(&mut buf).unwrap().0;
+    let incoming = open_incoming_packet(&bob, &mut sessions, &buf[..n])
+        .unwrap()
+        .new_session
+        .unwrap();
+    sessions.insert(incoming.session_id, incoming);
+    let start = Instant::now();
+    for _ in 0..100 {
+        send_transport(&tx, &mut session, &addr, &msg).unwrap();
+        let n = rx.recv_from(&mut buf).unwrap().0;
+        assert_eq!(
+            open_incoming_packet(&bob, &mut sessions, &buf[..n])
+                .unwrap()
+                .msg,
+            msg
+        );
+    }
+    let average = start.elapsed() / 100;
+    eprintln!("Mean localhost NoiseTransport delivery per 640-byte frame {average:?}");
+    #[cfg(not(debug_assertions))]
+    assert!(average < Duration::from_millis(1));
+    #[cfg(debug_assertions)]
+    assert!(average < Duration::from_millis(100));
+}

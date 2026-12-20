@@ -1,0 +1,20 @@
+[package]
+name = "hello"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal cryptographic P2P agent & friend bus and transport substrate built in Blaze (.bl)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "hello"
+path = "src/lib.bl"
+
+[[bin]]
+name = "hello"
+path = "src/main.bl"
+
+[[test]]
+name = "hello_e2e"
+path = "tests/hello_e2e.bl"
+
+[dependencies]

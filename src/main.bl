@@ -1,0 +1,710 @@
+#![forbid(unsafe_code)]
+use hello::{
+    channel::*,
+    crypto::{to_hex, Identity},
+    daemon::{self, DaemonConfig},
+    p2p::*,
+    wal::*,
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    env, fs,
+    io::{self, Read, Write},
+    net::UdpSocket,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration as D, Instant},
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn ms(n: u64) -> D {
+    D::from_millis(n)
+}
+struct Args(HashMap<String, String>);
+impl Args {
+    fn get(&self, k: &str) -> Option<&str> {
+        self.0.get(k).map(String::as_str)
+    }
+    fn num(&self, k: &str, d: u64) -> Result<u64> {
+        Ok(self.get(k).map(str::parse).transpose()?.unwrap_or(d))
+    }
+    fn print(&self, key: &str, v: String) {
+        if self.get("--json").is_some() {
+            println!("{{\"{key}\":\"{v}\"}}")
+        } else {
+            println!("{v}")
+        }
+    }
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("hello: {e}");
+        std::process::exit(1)
+    }
+}
+fn run() -> Result<()> {
+    let mut a = Args(HashMap::new());
+    let mut words = vec![];
+    let mut it = env::args().skip(1);
+    while let Some(k) = it.next() {
+        let v = match k.as_str() {
+            "--" => {
+                words.extend(it);
+                break;
+            }
+            "--json" | "--once" | "--relay-mode" | "--send-only" | "--recv-only" => String::new(),
+            "--home" | "--addr" | "--ttl" | "--peer" | "--kind" | "--since" | "--exec"
+            | "--timeout-ms" | "--poll-ms" | "--stream" | "--udp" | "--relay" | "--sync-ms"
+            | "--mode" | "--frame-bytes" | "--media" | "--recv-count" => {
+                it.next().ok_or_else(|| format!("missing value for {k}"))?
+            }
+            _ if k.starts_with("--") => return Err(format!("unknown option {k}").into()),
+            _ => {
+                words.push(k);
+                continue;
+            }
+        };
+        if a.0.insert(k, v).is_some() {
+            return Err("duplicate flag".into());
+        }
+    }
+    let home = if let Some(h) = a
+        .get("--home")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HELLO_HOME").map(PathBuf::from))
+    {
+        h
+    } else {
+        PathBuf::from(
+            env::var_os("HOME")
+                .or_else(|| env::var_os("USERPROFILE"))
+                .ok_or("no home directory")?,
+        )
+        .join(".hello")
+    };
+    let cmd = words.first().ok_or("expected command")?.as_str();
+    let count = match cmd {
+        "init" | "daemon" => 1,
+        "send" => 3,
+        "invite" | "join" | "watch" | "pipe" | "datagram" => 2,
+        _ => return Err("unknown command".into()),
+    };
+    if words.len() != count {
+        return Err("wrong number of arguments".into());
+    }
+    if cmd == "daemon" {
+        daemon::run_daemon_blocking(DaemonConfig {
+            home,
+            udp_addr: a.get("--udp").unwrap_or("127.0.0.1:0").into(),
+            relay_addr: a.get("--relay").map(String::from),
+            sync_interval_ms: a.num("--sync-ms", 2000)?,
+            relay_mode: a.get("--relay-mode").is_some(),
+        })?;
+        return Ok(());
+    }
+    let store = HomeStore::new(home);
+    let (id, _) = store.init_or_load()?;
+    if cmd == "init" {
+        a.print("peer_id", id.peer_id.to_hex());
+        return Ok(());
+    }
+    let name = &words[1];
+    let invite = if cmd == "join" && name.starts_with("hlo1.") {
+        Some(InviteToken::decode_and_verify(name, unix_now_secs())?)
+    } else {
+        None
+    };
+    let label = invite.as_ref().map_or(name, |t| &t.channel_name);
+    let existing = store.find_channel_by_name_or_id(label)?;
+    let fresh = existing.is_none();
+    let mut ch = existing.unwrap_or_else(|| ChannelRecord {
+        name: label.clone(),
+        channel_id: ChannelId::from_name_or_hex(label),
+        peers: vec![],
+        pending_invite: None,
+    });
+    let addr = fs::read_to_string(store.daemon_addr_path())
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let extra = a.get("--peer");
+    if let Some(t) = &invite {
+        if ch.channel_id.0 != t.channel_id {
+            return Err("invite channel mismatch".into());
+        }
+        let peer_id = t.inviter_peer_id();
+        store.upsert_peer(PeerRecord {
+            peer_id,
+            ed25519_pk: t.inviter_ed25519_pk,
+            x25519_pk: t.inviter_x25519_pk,
+            udp_addr: extra
+                .or(Some(&t.udp_addr))
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        })?;
+        if !ch.peers.contains(&peer_id) {
+            ch.peers.push(peer_id)
+        }
+        ch.pending_invite = Some(name.clone());
+    } else if cmd == "join" {
+        if let Some(dest) = extra {
+            let p = store
+                .load_peers()?
+                .into_iter()
+                .find(|p| p.udp_addr.as_deref() == Some(dest))
+                .ok_or("unknown peer, use an invite first")?;
+            if !ch.peers.contains(&p.peer_id) {
+                ch.peers.push(p.peer_id)
+            }
+        }
+    }
+    if fresh || cmd == "join" {
+        store.upsert_channel(ch.clone())?
+    }
+    if cmd == "invite" {
+        a.print(
+            "invite",
+            InviteToken::create(
+                &id,
+                label,
+                a.num("--ttl", 86400)?,
+                a.get("--addr").unwrap_or(&addr),
+            )
+            .encode_token(),
+        );
+        return Ok(());
+    }
+    if matches!(cmd, "pipe" | "datagram") {
+        match (cmd, a.get("--mode")) {
+            ("datagram", None) | (_, Some("ephemeral")) => {
+                return live_pipe(&a, id, ch, store.load_peers()?)
+            }
+            ("pipe", None | Some("reliable")) => {}
+            _ => return Err("invalid delivery mode".into()),
+        }
+    }
+    let wal = store.open_wal(&ch.channel_id)?;
+    let mut peers: Vec<_> = store
+        .load_peers()?
+        .into_iter()
+        .filter(|p| {
+            p.peer_id != id.peer_id
+                && (ch.peers.contains(&p.peer_id)
+                    || extra.is_some() && p.udp_addr.as_deref() == extra)
+        })
+        .collect();
+    if let Some(dest) = extra {
+        if !peers.iter().any(|p| p.udp_addr.as_deref() == Some(dest)) {
+            if peers.len() != 1 {
+                return Err("cannot determine --peer public key".into());
+            }
+            let mut p = peers[0].clone();
+            p.udp_addr = Some(dest.into());
+            peers.push(p);
+        }
+    }
+    peers.retain(|p| p.udp_addr.is_some());
+    let ipv6 = peers
+        .first()
+        .is_some_and(|p| p.udp_addr.as_deref().unwrap().starts_with('['));
+    let socket = UdpSocket::bind(if ipv6 { "[::]:0" } else { "0.0.0.0:0" })?;
+    let mut c = Client {
+        store,
+        id,
+        ch,
+        wal,
+        peers,
+        socket,
+        sessions: HashMap::new(),
+    };
+    if cmd != "watch" {
+        if let Some(t) = &c.ch.pending_invite {
+            c.send(sign_join_announce(&c.id, t.clone(), addr))?
+        }
+    }
+    match cmd {
+        "join" => {
+            c.sync()?;
+            c.poll(ms(150))?;
+            a.print("channel_id", c.ch.channel_id.to_hex())
+        }
+        "send" => {
+            let k = a.num("--kind", 0)?;
+            if k > 1 {
+                return Err("expected kind 0 or 1".into());
+            }
+            a.print(
+                "val_id",
+                c.push(k as u16, words[2].as_bytes().to_vec())?.to_hex(),
+            )
+        }
+        "watch" => watch(&a, c)?,
+        "pipe" => pipe(&a, c)?,
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+struct Client {
+    store: HomeStore,
+    id: Identity,
+    ch: ChannelRecord,
+    wal: ChannelWal,
+    peers: Vec<PeerRecord>,
+    socket: UdpSocket,
+    sessions: HashMap<u64, hello::crypto::NoiseSession>,
+}
+impl Client {
+    fn send(&mut self, msg: ProtoMsg) -> Result<()> {
+        for p in &self.peers {
+            let mut s = send_0rtt(
+                &self.socket,
+                &self.id,
+                &p.x25519_pk,
+                p.udp_addr.as_deref().unwrap(),
+                &msg,
+            )?;
+            s.peer_id = p.peer_id;
+            s.peer_ed25519_pk = p.ed25519_pk;
+            if self.sessions.len() >= 256 {
+                self.sessions.clear()
+            }
+            self.sessions.insert(s.session_id, s);
+        }
+        Ok(())
+    }
+    fn sync(&mut self) -> Result<()> {
+        self.wal.reload()?;
+        self.send(ProtoMsg::HaveHeads {
+            channel_id: self.ch.channel_id,
+            heads: ChannelDag::new(self.wal.envelopes()).heads(),
+        })
+    }
+    fn push(&mut self, k: u16, data: Vec<u8>) -> Result<ValId> {
+        self.wal.reload()?;
+        let dag = ChannelDag::new(self.wal.envelopes());
+        let e = Envelope::sign_new(
+            &self.id,
+            self.ch.channel_id.0,
+            dag.next_seq(),
+            &dag.next_parents(),
+            k,
+            data,
+        );
+        self.wal.append(&e)?;
+        let val = e.val_id();
+        self.send(ProtoMsg::EnvelopePush(e))?;
+        Ok(val)
+    }
+    fn poll(&mut self, wait: D) -> Result<()> {
+        let start = Instant::now();
+        let mut buf = [0; 65536];
+        while start.elapsed() < wait {
+            self.socket
+                .set_read_timeout(Some(wait.saturating_sub(start.elapsed()).max(ms(1))))?;
+            let (n, src) = match self.socket.recv_from(&mut buf) {
+                Ok(v) => v,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    break
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let Ok(pkt) = open_incoming_packet(&self.id, &mut self.sessions, &buf[..n]) else {
+                continue;
+            };
+            let Some(p) = self.peers.iter().find(|p| {
+                p.peer_id == pkt.peer_id
+                    && p.ed25519_pk == pkt.peer_ed25519_pk
+                    && p.x25519_pk == pkt.peer_x25519_pk
+            }) else {
+                continue;
+            };
+            if let Some(session) = pkt.new_session {
+                if self.sessions.len() >= 256 {
+                    self.sessions.clear();
+                }
+                self.sessions.insert(session.session_id, session);
+            }
+            match pkt.msg {
+                ProtoMsg::WantEnvelopes {
+                    channel_id,
+                    have_heads,
+                    ..
+                } if channel_id == self.ch.channel_id => {
+                    self.wal.reload()?;
+                    for env in ChannelDag::new(self.wal.envelopes()).missing_for_remote(&have_heads)
+                    {
+                        send_0rtt(
+                            &self.socket,
+                            &self.id,
+                            &p.x25519_pk,
+                            &src.to_string(),
+                            &ProtoMsg::EnvelopePush(env),
+                        )?;
+                    }
+                }
+                ProtoMsg::EnvelopePush(e) if e.channel_id == self.ch.channel_id.0 => {
+                    if let Err(P2pError::Wal(
+                        err @ (WalError::CorruptFrame { .. } | WalError::Io(_)),
+                    )) = daemon::ingest(&self.store, &self.id, &e)
+                    {
+                        return Err(err.into());
+                    }
+                }
+                ProtoMsg::HaveHeads { channel_id, heads } if channel_id == self.ch.channel_id => {
+                    let dag = ChannelDag::new(self.wal.envelopes());
+                    let missing_ids = dag.unknown_remote_heads(&heads);
+                    if !missing_ids.is_empty() {
+                        send_0rtt(
+                            &self.socket,
+                            &self.id,
+                            &p.x25519_pk,
+                            &src.to_string(),
+                            &ProtoMsg::WantEnvelopes {
+                                channel_id,
+                                missing_ids,
+                                have_heads: dag.heads(),
+                            },
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.wal.reload()?;
+        Ok(())
+    }
+}
+fn deliver(a: &Args, e: &Envelope) -> Result<()> {
+    let channel = ChannelId(e.channel_id).to_hex();
+    let sender = e.sender.to_hex();
+    let val = e.val_id().to_hex();
+    let kind = e.kind;
+    if let Some(script) = a.get("--exec") {
+        #[cfg(unix)]
+        let mut cmd = Command::new("sh");
+        #[cfg(unix)]
+        cmd.arg("-c").arg(script);
+        #[cfg(windows)]
+        let mut cmd = Command::new("cmd");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // --exec is a complete shell program. Preserve its own quoting.
+            cmd.args(["/D", "/S", "/C"])
+                .raw_arg(format!("\"{script}\""));
+        }
+        let mut child = cmd
+            .env("HELLO_CHANNEL", &channel)
+            .env("HELLO_SENDER", &sender)
+            .env("HELLO_VALID", &val)
+            .env("HELLO_KIND", kind.to_string())
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let written = child.stdin.take().unwrap().write_all(&e.payload);
+        if !child.wait()?.success() {
+            return Err("watch command failed".into());
+        }
+        written?;
+    }
+    let payload = String::from_utf8_lossy(&e.payload);
+    let mut out = io::stdout().lock();
+    if a.get("--json").is_some() {
+        let mut s = String::new();
+        for c in payload.chars() {
+            match c {
+                '"' | '\\' => {
+                    s.push('\\');
+                    s.push(c)
+                }
+                c if c < ' ' => s.push_str(&format!("\\u{:04x}", c as u32)),
+                _ => s.push(c),
+            }
+        }
+        writeln!(out,"{{\"channel\":\"{channel}\",\"sender\":\"{sender}\",\"val_id\":\"{val}\",\"kind\":{kind},\"payload\":\"{s}\"}}")?;
+    } else {
+        writeln!(out, "{sender} {payload}")?
+    }
+    out.flush()?;
+    Ok(())
+}
+fn watch(a: &Args, mut c: Client) -> Result<()> {
+    let path = c.store.cursor_path(&c.ch.channel_id);
+    let mut index = match a.get("--since").unwrap_or("cursor") {
+        "start" => 0,
+        "cursor" => {
+            let state = CursorStore::load(&path)?;
+            let i = usize::try_from(state.next_index)?;
+            if i > c.wal.len()
+                || i.checked_sub(1).map(|j| c.wal.envelopes()[j].val_id()) != state.last_val_id
+            {
+                return Err(WalError::CorruptCursor.into());
+            }
+            i
+        }
+        s => {
+            let id = ValId::from_hex(s)?;
+            c.wal
+                .envelopes()
+                .iter()
+                .position(|e| e.val_id() == id)
+                .ok_or("unknown --since value")?
+                + 1
+        }
+    };
+    let once = a.get("--once").is_some();
+    let timeout = ms(a.num("--timeout-ms", if once { 300 } else { u64::MAX })?);
+    let poll = ms(a.num("--poll-ms", 50)?.max(1));
+    let start = Instant::now();
+    let mut sync_at = D::ZERO;
+    let mut last = None;
+    loop {
+        if start.elapsed() >= sync_at && !c.peers.is_empty() {
+            c.sync()?;
+            sync_at = start.elapsed() + ms(1000)
+        }
+        for e in &c.wal.envelopes()[index..] {
+            deliver(a, e)?;
+            index += 1;
+            CursorStore::save(
+                &path,
+                &CursorState {
+                    next_index: index as u64,
+                    last_val_id: Some(e.val_id()),
+                },
+            )?;
+            last = Some(Instant::now());
+        }
+        if start.elapsed() >= timeout
+            || once && (c.peers.is_empty() || last.is_some_and(|t| t.elapsed() >= ms(250)))
+        {
+            return Ok(());
+        }
+        c.poll(poll.min(timeout.saturating_sub(start.elapsed())))?;
+    }
+}
+fn pipe(a: &Args, mut c: Client) -> Result<()> {
+    let stream_id = u32::try_from(a.num("--stream", 0)?)?;
+    let timeout = ms(a.num("--timeout-ms", u64::MAX)?);
+    let start = Instant::now();
+    let (tx, rx) = mpsc::sync_channel(8);
+    thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let mut bytes = vec![0; 4096];
+            let result = input.read(&mut bytes).map(|n| {
+                bytes.truncate(n);
+                bytes
+            });
+            let done = !matches!(&result,Ok(b) if !b.is_empty());
+            if tx.send(result).is_err() || done {
+                break;
+            }
+        }
+    });
+    let mut out = io::stdout().lock();
+    let mut pending = BTreeMap::new();
+    let (mut sent, mut received, mut index) = (0u64, 0u64, 0usize);
+    let (mut eof, mut fin) = (false, false);
+    let mut sync_at = D::ZERO;
+    while start.elapsed() < timeout {
+        if !eof {
+            if let Ok(bytes) = rx.try_recv() {
+                let bytes = bytes?;
+                eof = bytes.is_empty();
+                let frame = StreamFrame {
+                    stream_id,
+                    offset: sent,
+                    flags: if eof { STREAM_FLAG_FIN } else { 0 },
+                    bytes,
+                };
+                sent += frame.bytes.len() as u64;
+                c.push(KIND_STREAM_FRAME, frame.encode())?;
+            }
+        }
+        if start.elapsed() >= sync_at {
+            c.sync()?;
+            sync_at = start.elapsed() + ms(1000)
+        }
+        c.poll(ms(20).min(timeout.saturating_sub(start.elapsed())))?;
+        for e in &c.wal.envelopes()[index..] {
+            if e.sender == c.id.peer_id || e.kind != KIND_STREAM_FRAME {
+                continue;
+            }
+            let frame = StreamFrame::decode(&e.payload)?;
+            if frame.stream_id == stream_id && frame.offset >= received {
+                pending.entry(frame.offset).or_insert(frame);
+            }
+        }
+        index = c.wal.len();
+        while let Some(frame) = pending.remove(&received) {
+            out.write_all(&frame.bytes)?;
+            out.flush()?;
+            received += frame.bytes.len() as u64;
+            if frame.flags & STREAM_FLAG_FIN != 0 {
+                fin = true;
+                break;
+            }
+        }
+        if eof && fin {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn live_pipe(a: &Args, id: Identity, ch: ChannelRecord, peers: Vec<PeerRecord>) -> Result<()> {
+    let send = a.get("--recv-only").is_none();
+    let receive = a.get("--send-only").is_none();
+    if !send && !receive {
+        return Err("conflicting direction flags".into());
+    }
+    let size = a.num("--frame-bytes", 640)?;
+    // UDP limit less two tags, IK overhead and live header.
+    if !(1..=65507 - 2 - 192 - 58).contains(&size) {
+        return Err("invalid frame size".into());
+    }
+    let stream_id = u32::try_from(a.num("--stream", 0)?)?;
+    let channel_id = ch.channel_id.0;
+    let media_tag = parse_media_tag(a.get("--media").unwrap_or("raw"))?;
+    let timeout = ms(a.num("--timeout-ms", u64::MAX)?);
+    let mut remaining = a.num("--recv-count", u64::MAX)?;
+    let json = a.get("--json").is_some();
+    let dest = a.get("--peer");
+    let mut targets = Vec::new();
+    for p in &peers {
+        if p.peer_id != id.peer_id
+            && (ch.peers.contains(&p.peer_id) || dest.is_some() && dest == p.udp_addr.as_deref())
+        {
+            if let Some(addr) = dest.or(p.udp_addr.as_deref()) {
+                targets.push((p.x25519_pk, addr.to_owned(), None));
+            }
+        }
+    }
+    if send && targets.is_empty() {
+        return Err("no known destination peer".into());
+    }
+    let socket = UdpSocket::bind(a.get("--udp").unwrap_or("127.0.0.1:0"))?;
+    eprintln!("listening {}", socket.local_addr()?);
+    io::stderr().flush()?;
+    let start = Instant::now();
+    let mut sender = None;
+    if send {
+        let tx = socket.try_clone()?;
+        let local = id.clone();
+        let transmit = move || -> Result<()> {
+            let mut input = io::stdin().lock();
+            let mut pts_us = 0u64;
+            for seq in 1u64.. {
+                let mut payload = Vec::with_capacity(size as usize);
+                input.by_ref().take(size).read_to_end(&mut payload)?;
+                if payload.is_empty() {
+                    break;
+                }
+                pts_us = (start.elapsed().as_micros() as u64).max(pts_us + 1);
+                let msg = ProtoMsg::LiveDatagram(LiveDatagram {
+                    channel_id,
+                    stream_id,
+                    seq,
+                    pts_us,
+                    media_tag,
+                    payload,
+                });
+                for (key, addr, session) in &mut targets {
+                    match session {
+                        Some(s) if seq % 256 != 0 => send_transport(&tx, s, addr, &msg)?,
+                        _ => *session = Some(send_0rtt(&tx, &local, key, addr, &msg)?),
+                    }
+                }
+            }
+            Ok(())
+        };
+        let mut transmit = transmit;
+        if !receive {
+            return transmit();
+        }
+        sender = Some(thread::spawn(move || transmit().map_err(|e| e.to_string())));
+    }
+    let mut sessions = HashMap::new();
+    let mut buf = [0; 65536];
+    let mut out = io::stdout().lock();
+    while remaining > 0 && start.elapsed() < timeout {
+        if sender.as_ref().is_some_and(|s| s.is_finished()) {
+            sender
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| "sender panicked")??;
+        }
+        socket.set_read_timeout(Some(
+            timeout.saturating_sub(start.elapsed()).clamp(ms(1), ms(20)),
+        ))?;
+        let n = match socket.recv_from(&mut buf) {
+            Ok((n, _)) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(pkt) = open_incoming_packet(&id, &mut sessions, &buf[..n]) else {
+            continue;
+        };
+        let ProtoMsg::LiveDatagram(dg) = pkt.msg else {
+            continue;
+        };
+        if dg.channel_id != channel_id
+            || dg.stream_id != stream_id
+            || pkt.peer_id == id.peer_id
+            || !peers.iter().any(|p| {
+                p.peer_id == pkt.peer_id
+                    && p.ed25519_pk == pkt.peer_ed25519_pk
+                    && p.x25519_pk == pkt.peer_x25519_pk
+            })
+        {
+            continue;
+        }
+        if let Some(s) = pkt.new_session {
+            if sessions.len() >= 256 {
+                sessions.clear();
+            }
+            sessions.insert(s.session_id, s);
+        }
+        if json {
+            writeln!(
+                out,
+                r#"{{"kind":{},"channel_id":"{}","sender":"{}","stream_id":{},"seq":{},"pts_us":{},"media_tag":{},"payload_len":{},"payload_hex":"{}"}}"#,
+                KIND_LIVE_DATAGRAM,
+                ch.channel_id.to_hex(),
+                pkt.peer_id.to_hex(),
+                stream_id,
+                dg.seq,
+                dg.pts_us,
+                dg.media_tag,
+                dg.payload.len(),
+                to_hex(&dg.payload)
+            )?;
+        } else {
+            out.write_all(&dg.payload)?;
+        }
+        out.flush()?;
+        remaining -= 1;
+    }
+    Ok(())
+}

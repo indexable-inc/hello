@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  zero-dep-audit:
+    name: Zero-Dep & Safe-Code Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify zero external crates.io dependencies
+        run: |
+          set -euo pipefail
+          deps=$(awk '/^\[dependencies\]/{f=1;next} /^\[/{f=0} f && NF && $1 !~ /^#/' Cargo.toml)
+          if [ -n "$deps" ]; then
+            echo "ERROR: External dependencies are forbidden in Cargo.toml:"
+            echo "$deps"
+            exit 1
+          fi
+          echo "OK: zero external dependencies in Cargo.toml"
+      - name: Verify #![forbid(unsafe_code)] and zero unsafe blocks
+        run: |
+          set -euo pipefail
+          grep -q '#!\[forbid(unsafe_code)\]' src/lib.bl
+          grep -q '#!\[forbid(unsafe_code)\]' src/main.bl
+          if grep -rn '\bunsafe\b' src/ | grep -v 'forbid(unsafe_code)'; then
+            echo "ERROR: unsafe keyword found in src/"
+            exit 1
+          fi
+          echo "OK: #![forbid(unsafe_code)] verified across src/"
+
+  test:
+    name: Build & Test (${{ matrix.name }})
+    needs: zero-dep-audit
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Apple Silicon
+            os: macos-14
+          - name: Linux x86_64
+            os: ubuntu-latest
+          - name: Windows x86_64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run debug test suite (unit + live E2E)
+        run: cargo test --verbose
+      - name: Run release test suite (unit + live E2E)
+        run: cargo test --release --verbose
+      - name: Build release binary
+        run: cargo build --release

@@ -1,0 +1,485 @@
+use crate::crypto::{
+    b64url_decode, b64url_encode, ed25519_verify, from_hex_32, to_hex, Identity, PeerId,
+};
+use crate::wal::{atomic_write, ChannelId, ChannelWal, Envelope, ValId, WalError};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Debug)]
+pub struct PeerRecord {
+    pub peer_id: PeerId,
+    pub ed25519_pk: [u8; 32],
+    pub x25519_pk: [u8; 32],
+    pub udp_addr: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChannelRecord {
+    pub channel_id: ChannelId,
+    pub name: String,
+    pub peers: Vec<PeerId>,
+    pub pending_invite: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HomeStore {
+    pub home: PathBuf,
+}
+
+trait IntoIdentity {
+    fn into_identity(self) -> Result<Identity, WalError>;
+}
+impl IntoIdentity for Identity {
+    fn into_identity(self) -> Result<Identity, WalError> {
+        Ok(self)
+    }
+}
+impl<E: Into<WalError>> IntoIdentity for Result<Identity, E> {
+    fn into_identity(self) -> Result<Identity, WalError> {
+        self.map_err(Into::into)
+    }
+}
+
+fn read_rows<T>(
+    path: &Path,
+    parse: impl Fn([&str; 4]) -> Result<T, WalError>,
+) -> Result<Vec<T>, WalError> {
+    let data = match fs::read_to_string(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    data.lines()
+        .map(|line| {
+            let fields = line
+                .split('\t')
+                .collect::<Vec<_>>()
+                .try_into()
+                .map_err(|_| WalError::Invalid("expected four tab-separated fields"))?;
+            parse(fields)
+        })
+        .collect()
+}
+
+fn field(s: &str) -> Result<&str, WalError> {
+    if s.contains(&['\t', '\r', '\n'][..]) {
+        return Err(WalError::Invalid("invalid table field"));
+    }
+    Ok(s)
+}
+
+fn optional(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+impl HomeStore {
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        Self { home: home.into() }
+    }
+    pub fn identity_path(&self) -> PathBuf {
+        self.home.join("identity.key")
+    }
+    pub fn daemon_addr_path(&self) -> PathBuf {
+        self.home.join("daemon.addr")
+    }
+    pub fn cursor_path(&self, ch: &ChannelId) -> PathBuf {
+        self.home
+            .join("cursors")
+            .join(format!("{}.cur", ch.to_hex()))
+    }
+    pub fn open_wal(&self, ch: &ChannelId) -> Result<ChannelWal, WalError> {
+        let dir = self.home.join("channels");
+        fs::create_dir_all(&dir)?;
+        ChannelWal::open(&dir.join(format!("{}.wal", ch.to_hex())))
+    }
+    pub fn init_or_load(&self) -> Result<(Identity, bool), WalError> {
+        fs::create_dir_all(self.home.join("channels"))?;
+        fs::create_dir_all(self.home.join("cursors"))?;
+        let path = self.identity_path();
+        let mut options = fs::OpenOptions::new();
+        options.write(true).read(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                let id = Identity::generate().into_identity()?;
+                writeln!(file, "{}", to_hex(&id.seed))?;
+                file.sync_data()?;
+                Ok((id, true))
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let text = fs::read_to_string(path)?;
+                let seed = from_hex_32(text.trim_end())?;
+                Ok((Identity::from_seed(seed).into_identity()?, false))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn load_peers(&self) -> Result<Vec<PeerRecord>, WalError> {
+        read_rows(&self.home.join("peers.tab"), |[id, ed, x, addr]| {
+            let peer_id = PeerId::from_hex(id)?;
+            let ed25519_pk = from_hex_32(ed)?;
+            if PeerId::from_ed25519_pk(&ed25519_pk) != peer_id {
+                return Err(WalError::Invalid("peer key mismatch"));
+            }
+            Ok(PeerRecord {
+                peer_id,
+                ed25519_pk,
+                x25519_pk: from_hex_32(x)?,
+                udp_addr: optional(addr),
+            })
+        })
+    }
+    pub fn get_peer(&self, id: &PeerId) -> Result<Option<PeerRecord>, WalError> {
+        Ok(self.load_peers()?.into_iter().find(|r| &r.peer_id == id))
+    }
+    pub fn upsert_peer(&self, record: PeerRecord) -> Result<(), WalError> {
+        if PeerId::from_ed25519_pk(&record.ed25519_pk) != record.peer_id {
+            return Err(WalError::Invalid("peer key mismatch"));
+        }
+        let mut rows = self.load_peers()?;
+        rows.retain(|r| r.peer_id != record.peer_id);
+        rows.push(record);
+        let mut data = String::new();
+        for r in rows {
+            data.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                r.peer_id.to_hex(),
+                to_hex(&r.ed25519_pk),
+                to_hex(&r.x25519_pk),
+                field(r.udp_addr.as_deref().unwrap_or(""))?
+            ));
+        }
+        atomic_write(&self.home.join("peers.tab"), data.as_bytes())
+    }
+    pub fn load_channels(&self) -> Result<Vec<ChannelRecord>, WalError> {
+        read_rows(
+            &self.home.join("channels.tab"),
+            |[id, name, peers, invite]| {
+                let peers = if peers.is_empty() {
+                    Vec::new()
+                } else {
+                    peers
+                        .split(',')
+                        .map(PeerId::from_hex)
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                Ok(ChannelRecord {
+                    channel_id: ChannelId::from_hex(id)?,
+                    name: name.to_owned(),
+                    peers,
+                    pending_invite: optional(invite),
+                })
+            },
+        )
+    }
+    pub fn upsert_channel(&self, record: ChannelRecord) -> Result<(), WalError> {
+        let mut rows = self.load_channels()?;
+        rows.retain(|r| r.channel_id != record.channel_id);
+        rows.push(record);
+        let mut data = String::new();
+        for r in rows {
+            let peers = r
+                .peers
+                .iter()
+                .map(|p| p.to_hex())
+                .collect::<Vec<_>>()
+                .join(",");
+            data.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                r.channel_id.to_hex(),
+                field(&r.name)?,
+                peers,
+                field(r.pending_invite.as_deref().unwrap_or(""))?
+            ));
+        }
+        atomic_write(&self.home.join("channels.tab"), data.as_bytes())
+    }
+    pub fn get_channel(&self, id: &ChannelId) -> Result<Option<ChannelRecord>, WalError> {
+        Ok(self
+            .load_channels()?
+            .into_iter()
+            .find(|r| &r.channel_id == id))
+    }
+    pub fn find_channel_by_name_or_id(&self, s: &str) -> Result<Option<ChannelRecord>, WalError> {
+        let id = ChannelId::from_name_or_hex(s);
+        let rows = self.load_channels()?;
+        if let Some(row) = rows.iter().find(|r| r.channel_id == id) {
+            return Ok(Some(row.clone()));
+        }
+        Ok(rows.into_iter().find(|r| r.name == s))
+    }
+}
+
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Clone, Debug)]
+pub struct InviteToken {
+    pub channel_id: [u8; 32],
+    pub channel_name: String,
+    pub inviter_ed25519_pk: [u8; 32],
+    pub inviter_x25519_pk: [u8; 32],
+    pub udp_addr: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub sig: [u8; 64],
+}
+
+fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], WalError> {
+    let chunk = input
+        .get(..N)
+        .ok_or(WalError::Invalid("truncated invite"))?;
+    *input = &input[N..];
+    Ok(chunk.try_into().unwrap())
+}
+fn read_string(input: &mut &[u8]) -> Result<String, WalError> {
+    let len = u32::from_le_bytes(take(input)?) as usize;
+    let raw = input
+        .get(..len)
+        .ok_or(WalError::Invalid("invalid invite length"))?;
+    *input = &input[len..];
+    String::from_utf8(raw.to_vec()).map_err(|_| WalError::Invalid("invalid invite text"))
+}
+
+impl InviteToken {
+    pub fn create(
+        identity: &Identity,
+        channel_name: impl AsRef<str>,
+        ttl_secs: u64,
+        udp_addr: impl AsRef<str>,
+    ) -> Self {
+        let issued_at = unix_now_secs();
+        let channel_name = channel_name.as_ref();
+        let mut token = Self {
+            channel_id: ChannelId::from_name_or_hex(channel_name).0,
+            channel_name: channel_name.to_owned(),
+            inviter_ed25519_pk: identity.ed25519_pk,
+            inviter_x25519_pk: identity.x25519_pk,
+            udp_addr: udp_addr.as_ref().to_owned(),
+            issued_at,
+            expires_at: issued_at.saturating_add(ttl_secs),
+            sig: [0; 64],
+        };
+        token.sig = identity.sign(&token.unsigned_bytes());
+        token
+    }
+    fn unsigned_bytes(&self) -> Vec<u8> {
+        let mut out = b"hlo1.".to_vec();
+        out.extend(self.channel_id);
+        out.extend(self.inviter_ed25519_pk);
+        out.extend(self.inviter_x25519_pk);
+        out.extend(self.issued_at.to_le_bytes());
+        out.extend(self.expires_at.to_le_bytes());
+        for s in [&self.channel_name, &self.udp_addr] {
+            out.extend(
+                u32::try_from(s.len())
+                    .expect("invite field exceeds u32")
+                    .to_le_bytes(),
+            );
+            out.extend_from_slice(s.as_bytes());
+        }
+        out
+    }
+    pub fn encode_token(&self) -> String {
+        let mut bytes = self.unsigned_bytes();
+        bytes.extend(self.sig);
+        format!("hlo1.{}", b64url_encode(&bytes))
+    }
+    pub fn decode_and_verify(token: &str, now_unix: u64) -> Result<Self, WalError> {
+        let encoded = token
+            .strip_prefix("hlo1.")
+            .ok_or(WalError::Invalid("invalid invite prefix"))?;
+        let bytes = b64url_decode(encoded)?;
+        if b64url_encode(&bytes) != encoded {
+            return Err(WalError::Invalid("noncanonical invite"));
+        }
+        let mut input = bytes
+            .strip_prefix(b"hlo1.")
+            .ok_or(WalError::Invalid("invalid invite version"))?;
+        let value = Self {
+            channel_id: take(&mut input)?,
+            inviter_ed25519_pk: take(&mut input)?,
+            inviter_x25519_pk: take(&mut input)?,
+            issued_at: u64::from_le_bytes(take(&mut input)?),
+            expires_at: u64::from_le_bytes(take(&mut input)?),
+            channel_name: read_string(&mut input)?,
+            udp_addr: read_string(&mut input)?,
+            sig: take(&mut input)?,
+        };
+        if !input.is_empty()
+            || value.channel_id != ChannelId::from_name_or_hex(&value.channel_name).0
+            || !ed25519_verify(
+                &value.inviter_ed25519_pk,
+                &bytes[..bytes.len() - 64],
+                &value.sig,
+            )
+        {
+            return Err(WalError::Invalid("invalid invite"));
+        }
+        if value.expires_at < value.issued_at || now_unix > value.expires_at {
+            return Err(WalError::Invalid("expired invite"));
+        }
+        Ok(value)
+    }
+    pub fn inviter_peer_id(&self) -> PeerId {
+        PeerId::from_ed25519_pk(&self.inviter_ed25519_pk)
+    }
+}
+
+pub struct ChannelDag<'a> {
+    envelopes: &'a [Envelope],
+    ids: Vec<ValId>,
+    index: HashMap<ValId, usize>,
+}
+fn parents(e: &Envelope) -> impl Iterator<Item = ValId> + '_ {
+    e.parents
+        .iter()
+        .take(e.parent_count as usize)
+        .copied()
+        .map(ValId)
+}
+impl<'a> ChannelDag<'a> {
+    pub fn new(envelopes: &'a [Envelope]) -> Self {
+        let ids: Vec<_> = envelopes.iter().map(Envelope::val_id).collect();
+        let index = ids
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        Self {
+            envelopes,
+            ids,
+            index,
+        }
+    }
+    pub fn heads(&self) -> Vec<ValId> {
+        let mut heads: HashSet<_> = self.ids.iter().copied().collect();
+        for parent in self.envelopes.iter().flat_map(parents) {
+            heads.remove(&parent);
+        }
+        let mut result: Vec<_> = heads.into_iter().collect();
+        result.sort_unstable();
+        result
+    }
+    pub fn next_seq(&self) -> u64 {
+        self.envelopes
+            .iter()
+            .map(|e| e.seq)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .expect("channel sequence exhausted")
+    }
+    pub fn next_parents(&self) -> Vec<ValId> {
+        self.heads().into_iter().take(2).collect()
+    }
+    pub fn unknown_remote_heads(&self, remote_heads: &[ValId]) -> Vec<ValId> {
+        remote_heads
+            .iter()
+            .copied()
+            .filter(|id| !self.index.contains_key(id))
+            .collect()
+    }
+    pub fn missing_for_remote(&self, remote_heads: &[ValId]) -> Vec<Envelope> {
+        let mut known = HashSet::new();
+        let mut stack = remote_heads.to_vec();
+        while let Some(id) = stack.pop() {
+            if let Some(&i) = self.index.get(&id) {
+                if known.insert(id) {
+                    stack.extend(parents(&self.envelopes[i]));
+                }
+            }
+        }
+        // Iterative postorder also handles children received before their parents.
+        let mut result = Vec::new();
+        for &root in &self.ids {
+            let mut visit = vec![(root, false)];
+            while let Some((id, emit)) = visit.pop() {
+                let Some(&i) = self.index.get(&id) else {
+                    continue;
+                };
+                let e = &self.envelopes[i];
+                if emit {
+                    result.push(e.clone());
+                } else if known.insert(id) {
+                    visit.push((id, true));
+                    visit.extend(parents(e).map(|p| (p, false)));
+                }
+            }
+        }
+        result
+    }
+    pub fn verify_and_append(
+        wal: &mut ChannelWal,
+        env: &Envelope,
+        peer_ed25519_pk: &[u8; 32],
+    ) -> Result<bool, WalError> {
+        verify_and_append(wal, env, peer_ed25519_pk)
+    }
+}
+
+pub fn verify_and_append(
+    wal: &mut ChannelWal,
+    env: &Envelope,
+    peer_ed25519_pk: &[u8; 32],
+) -> Result<bool, WalError> {
+    env.verify_signature(peer_ed25519_pk)?;
+    wal.append(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn invite_integrity() {
+        let id = Identity::from_seed([9; 32]).into_identity().unwrap();
+        let mut invite = InviteToken::create(&id, "room", 30, "127.0.0.1:1234");
+        let token = invite.encode_token();
+        assert_eq!(
+            InviteToken::decode_and_verify(&token, invite.expires_at)
+                .unwrap()
+                .inviter_peer_id(),
+            id.peer_id
+        );
+        assert!(InviteToken::decode_and_verify(&token, invite.expires_at + 1).is_err());
+        invite.inviter_x25519_pk[0] ^= 1;
+        assert!(InviteToken::decode_and_verify(&invite.encode_token(), invite.issued_at).is_err());
+    }
+    #[test]
+    fn catch_up_fork_and_merge() {
+        let id = Identity::from_seed([2; 32]).into_identity().unwrap();
+        let make = |seq, ps: &[ValId], v| Envelope::sign_new(&id, [4; 32], seq, ps, 0, vec![v]);
+        let root = make(1, &[], 0);
+        let left = make(2, &[root.val_id()], 1);
+        let right = make(2, &[root.val_id()], 2);
+        let merge = make(3, &[left.val_id(), right.val_id()], 3);
+        let rows = [root, left, right, merge];
+        let fork = ChannelDag::new(&rows[..3]);
+        let mut heads = vec![rows[1].val_id(), rows[2].val_id()];
+        heads.sort();
+        assert_eq!(fork.heads(), heads);
+        let dag = ChannelDag::new(&rows);
+        assert_eq!(dag.next_seq(), 4);
+        assert_eq!(dag.heads(), vec![rows[3].val_id()]);
+        let missing = dag.missing_for_remote(&[rows[1].val_id(), ValId([7; 32])]);
+        assert_eq!(
+            missing.iter().map(Envelope::val_id).collect::<Vec<_>>(),
+            vec![rows[2].val_id(), rows[3].val_id()]
+        );
+        assert!(dag.missing_for_remote(&dag.heads()).is_empty());
+    }
+}

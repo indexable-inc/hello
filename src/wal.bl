@@ -1,0 +1,601 @@
+use crate::crypto::{self, blake3_hash, CryptoError, Identity, PeerId};
+use std::{
+    collections::HashMap,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[derive(Debug)]
+pub enum WalError {
+    Io(io::Error),
+    Crypto(CryptoError),
+    Invalid(&'static str),
+    CorruptFrame { offset: u64, reason: &'static str },
+    CorruptCursor,
+}
+
+impl From<io::Error> for WalError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<CryptoError> for WalError {
+    fn from(e: CryptoError) -> Self {
+        Self::Crypto(e)
+    }
+}
+impl fmt::Display for WalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => e.fmt(f),
+            Self::Crypto(e) => write!(f, "crypto error: {e:?}"),
+            Self::Invalid(s) => f.write_str(s),
+            Self::CorruptFrame { offset, reason } => {
+                write!(f, "corrupt WAL frame at byte {offset}: {reason}")
+            }
+            Self::CorruptCursor => f.write_str("corrupt consumer cursor"),
+        }
+    }
+}
+impl std::error::Error for WalError {}
+
+macro_rules! id_type {
+    ($name:ident) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+        pub struct $name(pub [u8; 32]);
+        impl $name {
+            pub fn to_hex(&self) -> String {
+                crypto::to_hex(&self.0)
+            }
+            pub fn from_hex(s: &str) -> Result<Self, CryptoError> {
+                crypto::from_hex_32(s).map(Self)
+            }
+            pub fn as_bytes(&self) -> &[u8; 32] {
+                &self.0
+            }
+        }
+    };
+}
+id_type!(ValId);
+id_type!(ChannelId);
+impl ChannelId {
+    pub fn from_name_or_hex(s: &str) -> Self {
+        if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(id) = Self::from_hex(s) {
+                return id;
+            }
+        }
+        Self(crypto::blake3_derive_key("hello-channel-v1", s.as_bytes()))
+    }
+}
+
+pub type EnvelopeKind = u16;
+pub const KIND_MESSAGE: u16 = 0;
+pub const KIND_EVENT: u16 = 1;
+pub const KIND_STREAM_FRAME: u16 = 2;
+pub const KIND_LIVE_DATAGRAM: u16 = 3;
+pub const STREAM_FLAG_FIN: u8 = 1;
+
+pub const MEDIA_RAW: u16 = 0;
+pub const MEDIA_PCM16: u16 = 1;
+pub const MEDIA_OPUS: u16 = 2;
+
+pub fn parse_media_tag(s: &str) -> Result<u16, WalError> {
+    match s.to_ascii_lowercase().as_str() {
+        "raw" => Ok(MEDIA_RAW),
+        "pcm16" => Ok(MEDIA_PCM16),
+        "opus" => Ok(MEDIA_OPUS),
+        _ => s.parse().map_err(|_| WalError::Invalid("invalid media tag")),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamFrame {
+    pub stream_id: u32,
+    pub offset: u64,
+    pub flags: u8,
+    pub bytes: Vec<u8>,
+}
+
+fn field<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], WalError> {
+    let mut buf = [0; N];
+    input
+        .read_exact(&mut buf)
+        .map_err(|_| WalError::Invalid("truncated field"))?;
+    Ok(buf)
+}
+
+impl StreamFrame {
+    // The enclosing envelope supplies the length of the remaining bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.stream_id.to_le_bytes().to_vec();
+        out.extend(self.offset.to_le_bytes());
+        out.push(self.flags);
+        out.extend_from_slice(&self.bytes);
+        out
+    }
+    pub fn decode(mut bytes: &[u8]) -> Result<Self, WalError> {
+        Ok(Self {
+            stream_id: u32::from_le_bytes(field(&mut bytes)?),
+            offset: u64::from_le_bytes(field(&mut bytes)?),
+            flags: field::<1>(&mut bytes)?[0],
+            bytes: bytes.to_vec(),
+        })
+    }
+}
+
+/// Ephemeral media carried directly by the transport, outside the WAL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveDatagram {
+    pub channel_id: [u8; 32],
+    pub stream_id: u32,
+    pub seq: u64,
+    pub pts_us: u64,
+    pub media_tag: u16,
+    pub payload: Vec<u8>,
+}
+
+impl LiveDatagram {
+    pub fn encode(&self) -> Vec<u8> {
+        let len = u32::try_from(self.payload.len()).expect("datagram payload exceeds u32");
+        let mut out = Vec::with_capacity(58 + self.payload.len());
+        out.extend_from_slice(&self.channel_id);
+        out.extend(self.stream_id.to_le_bytes());
+        out.extend(self.seq.to_le_bytes());
+        out.extend(self.pts_us.to_le_bytes());
+        out.extend(self.media_tag.to_le_bytes());
+        out.extend(len.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    pub fn decode(mut bytes: &[u8]) -> Result<Self, WalError> {
+        let channel_id = field(&mut bytes)?;
+        let stream_id = u32::from_le_bytes(field(&mut bytes)?);
+        let seq = u64::from_le_bytes(field(&mut bytes)?);
+        let pts_us = u64::from_le_bytes(field(&mut bytes)?);
+        let media_tag = u16::from_le_bytes(field(&mut bytes)?);
+        let len = u32::from_le_bytes(field(&mut bytes)?) as usize;
+        if bytes.len() != len {
+            return Err(WalError::Invalid("live datagram payload length mismatch"));
+        }
+        Ok(Self {
+            channel_id,
+            stream_id,
+            seq,
+            pts_us,
+            media_tag,
+            payload: bytes.to_vec(),
+        })
+    }
+}
+
+pub const ENVELOPE_MAGIC: [u8; 4] = *b"HLO1";
+const HEADER: usize = 147;
+const MIN_LEN: usize = HEADER + 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Envelope {
+    pub magic: [u8; 4],
+    pub channel_id: [u8; 32],
+    pub seq: u64,
+    pub parent_count: u8,
+    pub parents: [[u8; 32]; 2],
+    pub sender: PeerId,
+    pub kind: u16,
+    pub payload_len: u32,
+    pub payload: Vec<u8>,
+    pub sig: [u8; 64],
+}
+
+impl Envelope {
+    pub fn unsigned_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MIN_LEN + self.payload.len());
+        out.extend(self.magic);
+        out.extend(self.channel_id);
+        out.extend(self.seq.to_le_bytes());
+        out.push(self.parent_count);
+        out.extend(self.parents[0]);
+        out.extend(self.parents[1]);
+        out.extend_from_slice(self.sender.as_bytes());
+        out.extend(self.kind.to_le_bytes());
+        out.extend(self.payload_len.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.unsigned_bytes();
+        out.extend(self.sig);
+        out
+    }
+    fn validate(&self) -> Result<(), WalError> {
+        if self.magic != ENVELOPE_MAGIC
+            || self.parent_count > 2
+            || self.parents[self.parent_count as usize..]
+                .iter()
+                .any(|p| *p != [0; 32])
+            || self.payload_len as usize != self.payload.len()
+        {
+            return Err(WalError::Invalid("noncanonical envelope"));
+        }
+        Ok(())
+    }
+    pub fn decode(mut bytes: &[u8]) -> Result<Self, WalError> {
+        let magic = field(&mut bytes)?;
+        let channel_id = field(&mut bytes)?;
+        let seq = u64::from_le_bytes(field(&mut bytes)?);
+        let parent_count = field::<1>(&mut bytes)?[0];
+        let parents = [field(&mut bytes)?, field(&mut bytes)?];
+        let sender = PeerId(field(&mut bytes)?);
+        let kind = u16::from_le_bytes(field(&mut bytes)?);
+        let payload_len = u32::from_le_bytes(field(&mut bytes)?);
+        if bytes.len().checked_sub(64) != Some(payload_len as usize) {
+            return Err(WalError::Invalid("invalid payload length"));
+        }
+        let (payload, mut tail) = bytes.split_at(payload_len as usize);
+        let env = Self {
+            magic,
+            channel_id,
+            seq,
+            parent_count,
+            parents,
+            sender,
+            kind,
+            payload_len,
+            payload: payload.to_vec(),
+            sig: field(&mut tail)?,
+        };
+        env.validate()?;
+        Ok(env)
+    }
+    pub fn val_id(&self) -> ValId {
+        ValId(blake3_hash(&self.encode()))
+    }
+    pub fn sign_new(
+        identity: &Identity,
+        channel_id: [u8; 32],
+        seq: u64,
+        parents: &[ValId],
+        kind: u16,
+        payload: Vec<u8>,
+    ) -> Self {
+        assert!(parents.len() <= 2, "at most two parents");
+        let mut slots = [[0; 32]; 2];
+        for (slot, id) in slots.iter_mut().zip(parents) {
+            *slot = id.0;
+        }
+        let mut env = Self {
+            magic: ENVELOPE_MAGIC,
+            channel_id,
+            seq,
+            parent_count: parents.len() as u8,
+            parents: slots,
+            sender: PeerId(identity.peer_id.0),
+            kind,
+            payload_len: u32::try_from(payload.len()).expect("payload exceeds u32"),
+            payload,
+            sig: [0; 64],
+        };
+        env.sig = identity.sign(&env.unsigned_bytes());
+        env
+    }
+    pub fn verify_signature(&self, pk: &[u8; 32]) -> Result<(), WalError> {
+        self.validate()?;
+        if PeerId::from_ed25519_pk(pk) != self.sender
+            || !crypto::ed25519_verify(pk, &self.unsigned_bytes(), &self.sig)
+        {
+            return Err(WalError::Invalid("invalid envelope signature or sender"));
+        }
+        Ok(())
+    }
+}
+
+fn ensure_parent(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+pub struct ChannelWal {
+    path: PathBuf,
+    entries: Vec<Envelope>,
+    index: HashMap<ValId, usize>,
+    end: u64,
+}
+impl ChannelWal {
+    pub fn open(path: &Path) -> Result<Self, WalError> {
+        ensure_parent(path)?;
+        let mut wal = Self {
+            path: path.to_owned(),
+            ..Self::default()
+        };
+        wal.reload()?;
+        Ok(wal)
+    }
+    pub fn envelopes(&self) -> &[Envelope] {
+        &self.entries
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn contains(&self, id: &ValId) -> bool {
+        self.index.contains_key(id)
+    }
+    pub fn get(&self, id: &ValId) -> Option<&Envelope> {
+        self.index.get(id).map(|&i| &self.entries[i])
+    }
+
+    // Callers hold the file lock until the whole batch has been verified.
+    fn scan(&mut self, file: &mut File) -> Result<(), WalError> {
+        let size = file.metadata()?.len();
+        let mut offset = self.end;
+        if size < offset {
+            return Err(WalError::CorruptFrame {
+                offset: size,
+                reason: "file shrank",
+            });
+        }
+        file.seek(io::SeekFrom::Start(offset))?;
+        let mut pending = Vec::new();
+        while offset < size {
+            let bad = |reason| WalError::CorruptFrame { offset, reason };
+            let mut header = [0; 8];
+            file.read_exact(&mut header)
+                .map_err(|_| bad("short header"))?;
+            if &header[..4] != b"HWL1" {
+                return Err(bad("invalid magic"));
+            }
+            let len = u32::from_le_bytes(header[4..].try_into().unwrap()) as u64;
+            if len < MIN_LEN as u64 || len + 40 > size - offset {
+                return Err(bad("invalid length"));
+            }
+            let mut frame = header.to_vec();
+            file.take(len).read_to_end(&mut frame)?;
+            let mut digest = [0; 32];
+            file.read_exact(&mut digest)
+                .map_err(|_| bad("short checksum"))?;
+            if blake3_hash(&frame) != digest {
+                return Err(bad("checksum mismatch"));
+            }
+            let env = Envelope::decode(&frame[8..]).map_err(|_| bad("invalid envelope"))?;
+            pending.push((ValId(blake3_hash(&frame[8..])), env));
+            offset += len + 40;
+        }
+        for (id, env) in pending {
+            self.index.insert(id, self.entries.len());
+            self.entries.push(env);
+        }
+        self.end = offset;
+        Ok(())
+    }
+    pub fn reload(&mut self) -> Result<usize, WalError> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        file.lock_shared()?;
+        let before = self.len();
+        self.scan(&mut file)?;
+        Ok(self.len() - before)
+    }
+    pub fn append(&mut self, env: &Envelope) -> Result<bool, WalError> {
+        env.validate()?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        file.lock()?;
+        self.scan(&mut file)?;
+        let bytes = env.encode();
+        let id = ValId(blake3_hash(&bytes));
+        if self.contains(&id) {
+            return Ok(false);
+        }
+        let len = u32::try_from(bytes.len()).map_err(|_| WalError::Invalid("frame too large"))?;
+        let mut frame = b"HWL1".to_vec();
+        frame.extend(len.to_le_bytes());
+        frame.extend(bytes);
+        frame.extend(blake3_hash(&frame));
+        file.write_all(&frame)?;
+        file.flush()?;
+        file.sync_data()?;
+        self.end += frame.len() as u64;
+        self.index.insert(id, self.len());
+        self.entries.push(env.clone());
+        Ok(true)
+    }
+}
+
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), WalError> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    ensure_parent(path)?;
+    let (temp, mut file) = loop {
+        let temp = path.with_file_name(format!(
+            ".hello-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match File::create_new(&temp) {
+            Ok(f) => break (temp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        drop(file);
+        match fs::rename(&temp, path) {
+            #[cfg(windows)]
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                fs::remove_file(path)?;
+                fs::rename(&temp, path)
+            }
+            other => other,
+        }
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    Ok(result?)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CursorState {
+    pub next_index: u64,
+    pub last_val_id: Option<ValId>,
+}
+pub struct CursorStore;
+impl CursorStore {
+    pub fn load(path: &Path) -> Result<CursorState, WalError> {
+        let mut bytes = Vec::new();
+        match File::open(path) {
+            Ok(f) => f.take(78).read_to_end(&mut bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CursorState::default()),
+            Err(e) => return Err(e.into()),
+        };
+        if bytes.len() != 77 || &bytes[..4] != b"HCR1" || blake3_hash(&bytes[..45]) != bytes[45..] {
+            return Err(WalError::CorruptCursor);
+        }
+        let id = ValId(bytes[12..44].try_into().unwrap());
+        let last_val_id = match bytes[44] {
+            0 if id.0 == [0; 32] => None,
+            1 => Some(id),
+            _ => return Err(WalError::CorruptCursor),
+        };
+        Ok(CursorState {
+            next_index: u64::from_le_bytes(bytes[4..12].try_into().unwrap()),
+            last_val_id,
+        })
+    }
+    pub fn save(path: &Path, state: &CursorState) -> Result<(), WalError> {
+        let mut bytes = b"HCR1".to_vec();
+        bytes.extend(state.next_index.to_le_bytes());
+        bytes.extend(state.last_val_id.unwrap_or(ValId([0; 32])).0);
+        bytes.push(state.last_val_id.is_some() as u8);
+        bytes.extend(blake3_hash(&bytes));
+        atomic_write(path, &bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_datagram_codec_and_media_tags() {
+        for (name, tag) in [("RAW", 0), ("Pcm16", 1), ("opus", 2), ("65535", 65535)] {
+            assert_eq!(parse_media_tag(name).unwrap(), tag);
+        }
+        assert!(parse_media_tag("65536").is_err());
+        assert!(parse_media_tag("unknown").is_err());
+        let dg = LiveDatagram {
+            channel_id: [7; 32],
+            stream_id: 42,
+            seq: 123,
+            pts_us: 456,
+            media_tag: MEDIA_PCM16,
+            payload: vec![1, 2, 3],
+        };
+        let mut bytes = dg.encode();
+        assert_eq!(&bytes[52..], &[1, 0, 3, 0, 0, 0, 1, 2, 3]);
+        assert_eq!(LiveDatagram::decode(&bytes).unwrap(), dg);
+        for end in 0..bytes.len() {
+            assert!(LiveDatagram::decode(&bytes[..end]).is_err());
+        }
+        bytes.push(0);
+        assert!(LiveDatagram::decode(&bytes).is_err());
+    }
+
+    fn sample() -> (Identity, Envelope) {
+        let id = Identity::from_seed([7; 32]);
+        let env = Envelope::sign_new(&id, [1; 32], 1, &[], KIND_MESSAGE, b"hello".to_vec());
+        (id, env)
+    }
+    fn path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "hello-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+    #[test]
+    fn canonical_signature() {
+        let (identity, mut env) = sample();
+        let bytes = env.encode();
+        let decoded = Envelope::decode(&bytes).unwrap();
+        assert_eq!(decoded, env);
+        assert_eq!(decoded.val_id(), sample().1.val_id());
+        decoded.verify_signature(&identity.ed25519_pk).unwrap();
+        env.sig[0] ^= 1;
+        assert!(env.verify_signature(&identity.ed25519_pk).is_err());
+        for i in [0, 44, 45, 77, 143] {
+            let mut bad = bytes.clone();
+            bad[i] ^= 4;
+            assert!(Envelope::decode(&bad).is_err());
+        }
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(Envelope::decode(&trailing).is_err());
+    }
+    #[test]
+    fn shared_wal_and_corruption() {
+        let path = path("wal");
+        let mut writer = ChannelWal::open(&path).unwrap();
+        let mut reader = ChannelWal::open(&path).unwrap();
+        let (_, env) = sample();
+        assert!(writer.append(&env).unwrap());
+        assert_eq!(reader.reload().unwrap(), 1);
+        assert_eq!(reader.get(&env.val_id()), Some(&env));
+        assert!(!reader.append(&env).unwrap());
+        let bytes = fs::read(&path).unwrap();
+        for i in [0, 4, 8 + HEADER, bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[i] ^= 1;
+            fs::write(&path, bad).unwrap();
+            assert!(matches!(
+                ChannelWal::open(&path),
+                Err(WalError::CorruptFrame { offset: 0, .. })
+            ));
+        }
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(matches!(
+            ChannelWal::open(&path),
+            Err(WalError::CorruptFrame { .. })
+        ));
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn durable_cursor() {
+        let path = path("cur");
+        assert_eq!(CursorStore::load(&path).unwrap(), CursorState::default());
+        let state = CursorState {
+            next_index: 9,
+            last_val_id: Some(ValId([5; 32])),
+        };
+        CursorStore::save(&path, &CursorState::default()).unwrap();
+        CursorStore::save(&path, &state).unwrap();
+        assert_eq!(CursorStore::load(&path).unwrap(), state);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[4] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            CursorStore::load(&path),
+            Err(WalError::CorruptCursor)
+        ));
+        fs::remove_file(path).unwrap();
+    }
+}
