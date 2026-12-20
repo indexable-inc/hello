@@ -21,6 +21,30 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn ms(n: u64) -> D {
     D::from_millis(n)
 }
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn shell_arg(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-:/@+".contains(c)) {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 struct Args(HashMap<String, String>);
 impl Args {
     fn get(&self, k: &str) -> Option<&str> {
@@ -31,7 +55,7 @@ impl Args {
     }
     fn print(&self, key: &str, v: String) {
         if self.get("--json").is_some() {
-            println!("{{\"{key}\":\"{v}\"}}")
+            println!("{{\"{}\":\"{}\"}}", json_escape(key), json_escape(&v))
         } else {
             println!("{v}")
         }
@@ -56,7 +80,7 @@ fn run() -> Result<()> {
             "--json" | "--once" | "--relay-mode" | "--send-only" | "--recv-only" => String::new(),
             "--home" | "--addr" | "--ttl" | "--peer" | "--kind" | "--since" | "--exec"
             | "--timeout-ms" | "--poll-ms" | "--stream" | "--udp" | "--relay" | "--sync-ms"
-            | "--mode" | "--frame-bytes" | "--media" | "--recv-count" => {
+            | "--friend" | "--mode" | "--frame-bytes" | "--media" | "--recv-count" => {
                 it.next().ok_or_else(|| format!("missing value for {k}"))?
             }
             _ if k.starts_with("--") => return Err(format!("unknown option {k}").into()),
@@ -87,7 +111,7 @@ fn run() -> Result<()> {
     let count = match cmd {
         "init" | "daemon" => 1,
         "send" => 3,
-        "invite" | "join" | "watch" | "pipe" | "datagram" => 2,
+        "invite" | "share" | "join" | "watch" | "pipe" | "datagram" => 2,
         _ => return Err("unknown command".into()),
     };
     if words.len() != count {
@@ -162,17 +186,55 @@ fn run() -> Result<()> {
     if fresh || cmd == "join" {
         store.upsert_channel(ch.clone())?
     }
-    if cmd == "invite" {
-        a.print(
-            "invite",
-            InviteToken::create(
-                &id,
-                label,
-                a.num("--ttl", 86400)?,
-                a.get("--addr").unwrap_or(&addr),
-            )
-            .encode_token(),
+    if matches!(cmd, "invite" | "share") {
+        let ttl = a.num("--ttl", 86400)?;
+        let relay = a.get("--relay");
+        let invite_addr = a.get("--addr").unwrap_or_else(|| {
+            if cmd == "share" && addr.is_empty() {
+                relay.unwrap_or("")
+            } else {
+                &addr
+            }
+        });
+        let token = InviteToken::create(&id, label, ttl, invite_addr).encode_token();
+        if cmd == "invite" {
+            a.print("invite", token);
+            return Ok(());
+        }
+
+        let peer_id = id.peer_id.to_hex();
+        let ch_arg = shell_arg(label);
+        let tok_arg = shell_arg(&token);
+        let daemon = relay.map_or_else(String::new, |r| {
+            let r_arg = shell_arg(r);
+            format!("(./target/release/hello daemon --relay {r_arg} &) && ")
+        });
+        let join_cmd = format!(
+            "git clone https://github.com/indexable-inc/hello && cd hello && cargo build --release && \
+             {daemon}./target/release/hello join {tok_arg} && ./target/release/hello send {ch_arg} \"hey!\""
         );
+        let watch_cmd = format!("hello watch {ch_arg} --exec \"<agent-wake-cmd>\"");
+        let greeting = a.get("--friend").map_or_else(String::new, |name| format!("Hey {name}! "));
+        let relay_line = relay.map_or_else(String::new, |r| format!("\nRelay: {r}"));
+        let message_text = format!(
+            "{greeting}Connect with me on hello (channel \"{label}\"):\n\n\
+             Invite: {token}\nPeer ID: {peer_id}{relay_line}\n\n\
+             1-line join:\n{join_cmd}\n\n\
+             Already have hello? Run: hello join {tok_arg} && hello send {ch_arg} \"hey!\""
+        );
+        if a.get("--json").is_some() {
+            println!(
+                r#"{{"channel":"{}","peer_id":"{}","token":"{}","join_cmd":"{}","message_text":"{}","watch_cmd":"{}"}}"#,
+                json_escape(label),
+                json_escape(&peer_id),
+                json_escape(&token),
+                json_escape(&join_cmd),
+                json_escape(&message_text),
+                json_escape(&watch_cmd),
+            );
+        } else {
+            println!("{message_text}");
+        }
         return Ok(());
     }
     if matches!(cmd, "pipe" | "datagram") {
@@ -418,17 +480,7 @@ fn deliver(a: &Args, e: &Envelope) -> Result<()> {
     let payload = String::from_utf8_lossy(&e.payload);
     let mut out = io::stdout().lock();
     if a.get("--json").is_some() {
-        let mut s = String::new();
-        for c in payload.chars() {
-            match c {
-                '"' | '\\' => {
-                    s.push('\\');
-                    s.push(c)
-                }
-                c if c < ' ' => s.push_str(&format!("\\u{:04x}", c as u32)),
-                _ => s.push(c),
-            }
-        }
+        let s = json_escape(&payload);
         writeln!(out,"{{\"channel\":\"{channel}\",\"sender\":\"{sender}\",\"val_id\":\"{val}\",\"kind\":{kind},\"payload\":\"{s}\"}}")?;
     } else {
         writeln!(out, "{sender} {payload}")?

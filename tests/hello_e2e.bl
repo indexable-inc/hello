@@ -6,6 +6,7 @@ use hello::{
     wal::{ChannelId, ValId},
 };
 use std::{
+    collections::HashMap,
     fs,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::UdpSocket,
@@ -121,6 +122,104 @@ impl Home {
         g
     }
 }
+fn parse_json_string_map(json: &str) -> HashMap<String, String> {
+    fn string(input: &mut std::str::Chars<'_>) -> String {
+        assert_eq!(input.next(), Some('"'));
+        let mut value = String::new();
+        loop {
+            value.push(match input.next().expect("unterminated JSON string") {
+                '"' => return value,
+                '\\' => match input.next().unwrap() {
+                    c @ ('"' | '\\' | '/') => c,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'b' => '\x08',
+                    'f' => '\x0c',
+                    'u' => {
+                        let unit = (0..4).fold(0, |n, _| {
+                            n * 16 + input.next().unwrap().to_digit(16).unwrap()
+                        });
+                        char::from_u32(unit).unwrap()
+                    }
+                    c => panic!("invalid JSON escape {c:?}"),
+                },
+                c if c < ' ' => panic!("raw control character in JSON"),
+                c => c,
+            });
+        }
+    }
+
+    let mut input = json.chars();
+    let mut fields = HashMap::new();
+    assert_eq!(input.next(), Some('{'));
+    loop {
+        let key = string(&mut input);
+        assert_eq!(input.next(), Some(':'));
+        assert!(fields.insert(key, string(&mut input)).is_none());
+        match input.next() {
+            Some(',') => continue,
+            Some('}') => break,
+            _ => panic!("expected comma or end of object"),
+        }
+    }
+    assert_eq!(input.next(), None);
+    fields
+}
+
+#[test]
+fn share_escapes_shell_arguments_and_json_controls() {
+    let home = Home::new();
+    let friend = "a\"b\\c\n\r\t\u{1f}";
+    let json = home.run(&[
+        "share", "team's room", "--friend", friend, "--relay", "relay name", "--json",
+    ]);
+    let fields = parse_json_string_map(&json);
+    assert!(fields["message_text"].starts_with(&format!("Hey {friend}! ")));
+    assert!(fields["join_cmd"].contains("--relay 'relay name'"));
+    assert!(fields["join_cmd"].contains(r"hello send 'team'\''s room'"));
+    assert!(fields["watch_cmd"].contains(r"hello watch 'team'\''s room'"));
+}
+
+#[test]
+fn e2e_share_json_bootstrap_joins_and_roundtrips() {
+    let (a, b) = (Home::new(), Home::new());
+    let (_ad, addr) = a.daemon();
+    let json = a.run(&["share", "my-room", "--friend", "alex", "--addr", &addr, "--json"]);
+    let fields = parse_json_string_map(&json);
+    assert_eq!(fields.len(), 6);
+    assert_eq!(fields["channel"], "my-room");
+    assert_eq!(fields["peer_id"], a.run(&["init"]));
+    let token = fields["token"].clone();
+    assert!(token.starts_with("hlo1."));
+    let join = &fields["join_cmd"];
+    assert!(join.contains("https://github.com/indexable-inc/hello"));
+    assert!(join.contains("hello join"));
+    assert!(join.contains(&token));
+    assert!(join.contains("hello send my-room \"hey!\""));
+    let message = &fields["message_text"];
+    assert!(message.contains("alex"));
+    assert!(message.contains(&format!("Invite: {token}\nPeer ID: {}", fields["peer_id"])));
+    assert!(message.contains(&format!("1-line join:\n{join}\n")));
+    assert_eq!(fields["watch_cmd"], "hello watch my-room --exec \"<agent-wake-cmd>\"");
+
+    let human = a.run(&["share", "my-room", "--friend", "alex", "--relay", "203.0.113.10:9900"]);
+    assert!(human.contains("alex"));
+    assert!(human.contains("hlo1."));
+    assert!(human.contains("--relay 203.0.113.10:9900"));
+
+    b.run(&["init"]);
+    b.run(&["join", &token]);
+    let _bd = b.daemon().0;
+    let watch = ["watch", "my-room", "--once", "--json", "--timeout-ms", "5000"];
+    a.run(&["send", "my-room", "welcome-alex"]);
+    assert!(b.run(&watch).contains("welcome-alex"));
+    // Advance A's cursor past its own message before waiting for the reply.
+    assert!(a.run(&watch).contains("welcome-alex"));
+    b.run(&["send", "my-room", "hey-from-alex"]);
+    assert!(a.run(&watch).contains("hey-from-alex"));
+}
+
 #[test]
 fn e2e_init_persists_peer_id() {
     let h = Home::new();

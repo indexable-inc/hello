@@ -39,16 +39,19 @@ hello daemon [--udp <addr>] [--home <dir>] [--relay <addr>]
 # 3. Emit a signed capability invite token for a channel
 hello invite <channel> [--ttl <secs>] [--addr <udp>] [--home <dir>] [--json]
 
-# 4. Join a channel via invite token or channel name + peer address
+# 4. Prepare a signed invite and copy-ready connection instructions
+hello share <channel> [--ttl <secs>] [--addr <udp>] [--relay <addr>] [--friend <name>] [--json]
+
+# 5. Join a channel via invite token or channel name + peer address
 hello join <channel_or_invite> [--peer <udp>] [--home <dir>] [--json]
 
-# 5. Sign, append to WAL, and push an encrypted message or event
+# 6. Sign, append to WAL, and push an encrypted message or event
 hello send <channel> <msg> [--kind <0|1>] [--peer <udp>] [--home <dir>] [--json]
 
-# 6. Watch a channel, persist consumer cursor, and optionally wake a command
+# 7. Watch a channel, persist consumer cursor, and optionally wake a command
 hello watch <channel> [--since <val_id|cursor|start>] [--exec <cmd>] [--json] [--once] [--home <dir>]
 
-# 7. Bidirectional stream or real-time voice/media transport over stdin/stdout
+# 8. Bidirectional stream or real-time voice/media transport over stdin/stdout
 #    - --mode reliable  (default): kind=2 ordered WAL-backed StreamFrame
 #    - --mode ephemeral (zero WAL, zero HOL blocking): kind=3 LiveDatagram (raw|pcm16|opus)
 hello pipe <channel> [--mode reliable|ephemeral] [--stream <id>] [--media raw|pcm16|opus] [--peer <udp>] [--udp <addr>] [--home <dir>]
@@ -61,6 +64,10 @@ When `--exec <cmd>` is passed to `hello watch`, each new envelope invokes `<cmd>
 - `HELLO_VALID` — envelope `ValId` hex
 - `HELLO_KIND` — numeric kind (`0`, `1`, or `2`)
 
+## Agent Skill: Connect with a Friend
+
+Follow [skills/hello-connect/SKILL.md](skills/hello-connect/SKILL.md) to generate an invite, confirm delivery with the user, and wake an agent on the first message.
+
 ## File Layout
 
 ```text
@@ -71,7 +78,8 @@ src/
   channel.bl    # HomeStore, signed InviteToken, Merkle-head ChannelDag & 1-RTT catch-up
   p2p.bl        # Wire framing, Noise UDP transport, NAT hole-punch, opaque relay framing
   daemon.bl     # Resident P2P + WAL sync node + zero-knowledge relay mode
-  main.bl       # 7-subcommand CLI (human + --json JSONL)
+  main.bl       # 8-subcommand CLI (human + --json JSONL)
+skills/hello-connect/SKILL.md  # Friend onboarding and agent wake-up
 tests/
   hello_e2e.bl  # Live cross-process 2-peer E2E test suite
 docs/
