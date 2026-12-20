@@ -1,0 +1,38 @@
+#![forbid(unsafe_code)]
+
+#[path = "common.bl"]
+mod common;
+
+use hello::MediaTag;
+use std::time::Duration;
+
+// Use one echo node per channel to avoid echo loops.
+fn main() -> Result<(), String> {
+    let (node, channel) = common::connect("voice", None)?;
+    let sub = node.subscribe_datagrams(&channel)?;
+    loop {
+        let Some(frame) = sub.recv_timeout(Duration::from_secs(5))? else {
+            continue;
+        };
+        if !matches!(frame.media, MediaTag::Pcm16 | MediaTag::Opus) {
+            continue;
+        }
+        println!(
+            "{} stream={} seq={} pts={}µs {:?} {} bytes",
+            &frame.sender.to_hex()[..12],
+            frame.stream_id,
+            frame.seq,
+            frame.pts_us,
+            frame.media,
+            frame.payload.len(),
+        );
+        node.send_datagram(
+            &channel,
+            frame.stream_id,
+            frame.seq,
+            frame.pts_us,
+            frame.media,
+            &frame.payload,
+        )?;
+    }
+}

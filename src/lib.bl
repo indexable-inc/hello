@@ -10,3 +10,10 @@ pub mod channel;
 pub mod p2p;
 #[path = "daemon.bl"]
 pub mod daemon;
+#[path = "client.bl"]
+pub mod client;
+
+pub use channel::InviteToken;
+pub use client::{ChannelSub, DatagramFrame, DatagramSub, HelloNode};
+pub use crypto::PeerId;
+pub use wal::{ChannelId, Envelope, LiveDatagram, MediaTag, ValId};

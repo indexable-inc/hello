@@ -17,4 +17,16 @@ path = "src/main.bl"
 name = "hello_e2e"
 path = "tests/hello_e2e.bl"
 
+[[example]]
+name = "notify_overlay"
+path = "examples/notify_overlay.bl"
+
+[[example]]
+name = "voice_echo"
+path = "examples/voice_echo.bl"
+
+[[test]]
+name = "lib_api_e2e"
+path = "tests/lib_api_e2e.bl"
+
 [dependencies]

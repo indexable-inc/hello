@@ -1,0 +1,440 @@
+#![forbid(unsafe_code)]
+use crate::{
+    channel::*,
+    crypto::{Identity, NoiseSession, PeerId},
+    daemon::*,
+    p2p::{send_0rtt, send_transport, sign_join_announce, ProtoMsg},
+    wal::*,
+};
+use std::{
+    collections::HashMap,
+    net::{SocketAddr, UdpSocket},
+    path::PathBuf,
+    sync::{mpsc, Arc, Mutex},
+    time::Duration,
+};
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+pub struct HelloNode {
+    store: HomeStore,
+    identity: Identity,
+    daemon: Option<RunningDaemon>,
+    hub: Option<Arc<DaemonHub>>,
+    sessions: Mutex<HashMap<(PeerId, String), NoiseSession>>,
+    writer: Mutex<()>,
+}
+impl HelloNode {
+    pub fn open(home: impl Into<PathBuf>) -> Result<Self, String> {
+        let store = HomeStore::new(home);
+        let (identity, _) = store.init_or_load().map_err(err)?;
+        Ok(Self {
+            store,
+            identity,
+            daemon: None,
+            hub: None,
+            sessions: Mutex::default(),
+            writer: Mutex::new(()),
+        })
+    }
+    pub fn start(home: impl Into<PathBuf>, bind_udp: &str) -> Result<Self, String> {
+        let mut node = Self::open(home)?;
+        let hub = Arc::new(DaemonHub::default());
+        node.daemon = Some(
+            RunningDaemon::spawn_with_hub(
+                DaemonConfig {
+                    home: node.store.home.clone(),
+                    udp_addr: bind_udp.into(),
+                    relay_addr: None,
+                    sync_interval_ms: 250,
+                    relay_mode: false,
+                },
+                hub.clone(),
+            )
+            .map_err(err)?,
+        );
+        node.hub = Some(hub);
+        Ok(node)
+    }
+    fn advertised(&self) -> String {
+        match &self.daemon {
+            Some(d) => d.local_addr().to_string(),
+            None => std::fs::read_to_string(self.store.daemon_addr_path())
+                .unwrap_or_default()
+                .trim()
+                .into(),
+        }
+    }
+    pub fn local_addr(&self) -> SocketAddr {
+        self.advertised()
+            .parse()
+            .unwrap_or_else(|_| SocketAddr::from(([0; 4], 0)))
+    }
+    pub fn peer_id(&self) -> PeerId {
+        self.identity.peer_id
+    }
+    fn socket(&self, dest: &str) -> Result<UdpSocket, String> {
+        match &self.daemon {
+            Some(d) => d.try_clone_socket(),
+            None if dest.starts_with('[') => UdpSocket::bind("[::]:0"),
+            None => UdpSocket::bind("0.0.0.0:0"),
+        }
+        .map_err(err)
+    }
+    fn channel(&self, name: &str) -> Result<ChannelRecord, String> {
+        self.store
+            .find_channel_by_name_or_id(name)
+            .map_err(err)?
+            .ok_or_else(|| format!("unknown channel {name}"))
+    }
+    fn new_channel(name: &str) -> ChannelRecord {
+        ChannelRecord {
+            channel_id: ChannelId::from_name_or_hex(name),
+            name: name.into(),
+            peers: vec![],
+            pending_invite: None,
+        }
+    }
+    pub fn invite(
+        &self,
+        channel: &str,
+        ttl_secs: u64,
+        advertise_addr: Option<&str>,
+    ) -> Result<InviteToken, String> {
+        if self
+            .store
+            .find_channel_by_name_or_id(channel)
+            .map_err(err)?
+            .is_none()
+        {
+            self.store
+                .upsert_channel(Self::new_channel(channel))
+                .map_err(err)?;
+        }
+        Ok(InviteToken::create(
+            &self.identity,
+            channel,
+            ttl_secs,
+            advertise_addr
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.advertised()),
+        ))
+    }
+    pub fn join(&self, invite_str: &str) -> Result<String, String> {
+        let token = InviteToken::decode_and_verify(invite_str, unix_now_secs()).map_err(err)?;
+        let mut ch = self
+            .store
+            .find_channel_by_name_or_id(&token.channel_name)
+            .map_err(err)?
+            .unwrap_or_else(|| Self::new_channel(&token.channel_name));
+        let channel_id = ch.channel_id;
+        if channel_id.0 != token.channel_id {
+            return Err("invite channel mismatch".into());
+        }
+        let peer_id = token.inviter_peer_id();
+        let addr = &token.udp_addr;
+        self.store
+            .upsert_peer(PeerRecord {
+                peer_id,
+                ed25519_pk: token.inviter_ed25519_pk,
+                x25519_pk: token.inviter_x25519_pk,
+                udp_addr: (!addr.is_empty()).then(|| addr.clone()),
+            })
+            .map_err(err)?;
+        if !ch.peers.contains(&peer_id) {
+            ch.peers.push(peer_id);
+        }
+        ch.pending_invite = Some(invite_str.into());
+        self.store.upsert_channel(ch).map_err(err)?;
+        if !addr.is_empty() {
+            let socket = self.socket(addr)?;
+            let wal = self.store.open_wal(&channel_id).map_err(err)?;
+            let heads = ChannelDag::new(wal.envelopes()).heads();
+            let reply = self.hub.as_ref().map(|h| h.watch_sync(channel_id));
+            let local = self
+                .daemon
+                .as_ref()
+                .map(|d| d.local_addr().to_string())
+                .unwrap_or_default();
+            for msg in [
+                sign_join_announce(&self.identity, invite_str.into(), local),
+                ProtoMsg::HaveHeads { channel_id, heads },
+            ] {
+                send_0rtt(
+                    &socket,
+                    &self.identity,
+                    &token.inviter_x25519_pk,
+                    addr,
+                    &msg,
+                )
+                .map_err(err)?;
+            }
+            if let Some(rx) = reply {
+                let _ = rx.recv_timeout(Duration::from_millis(300));
+            }
+        }
+        Ok(token.channel_name)
+    }
+    pub fn send(&self, channel: &str, text: &str) -> Result<ValId, String> {
+        self.push(channel, KIND_MESSAGE, text.as_bytes())
+    }
+    pub fn send_event(&self, channel: &str, payload: &[u8]) -> Result<ValId, String> {
+        self.push(channel, KIND_EVENT, payload)
+    }
+    fn push(&self, channel: &str, kind: u16, payload: &[u8]) -> Result<ValId, String> {
+        let _guard = self.writer.lock().map_err(err)?;
+        let ch = self.channel(channel)?;
+        let mut wal = self.store.open_wal(&ch.channel_id).map_err(err)?;
+        let dag = ChannelDag::new(wal.envelopes());
+        let env = Envelope::sign_new(
+            &self.identity,
+            ch.channel_id.0,
+            dag.next_seq(),
+            &dag.next_parents(),
+            kind,
+            payload.to_vec(),
+        );
+        if wal.append(&env).map_err(err)? {
+            if let Some(hub) = &self.hub {
+                hub.publish_envelope(env.clone());
+            }
+        }
+        let id = env.val_id();
+        self.broadcast(&ch, ProtoMsg::EnvelopePush(env))?;
+        Ok(id)
+    }
+    pub fn send_datagram(
+        &self,
+        channel: &str,
+        stream_id: u32,
+        seq: u64,
+        pts_us: u64,
+        media: MediaTag,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let ch = self.channel(channel)?;
+        self.broadcast(
+            &ch,
+            ProtoMsg::LiveDatagram(LiveDatagram {
+                channel_id: ch.channel_id.0,
+                stream_id,
+                seq,
+                pts_us,
+                media_tag: media.into(),
+                payload: payload.to_vec(),
+            }),
+        )
+    }
+    fn broadcast(&self, ch: &ChannelRecord, msg: ProtoMsg) -> Result<(), String> {
+        let mut outcome = Ok(());
+        for peer in self.store.load_peers().map_err(err)? {
+            if peer.peer_id == self.peer_id() || !ch.peers.contains(&peer.peer_id) {
+                continue;
+            }
+            if let Some(addr) = &peer.udp_addr {
+                outcome = outcome.and(self.send_to(&peer, addr, &msg));
+            }
+        }
+        outcome
+    }
+    fn send_to(&self, peer: &PeerRecord, addr: &str, msg: &ProtoMsg) -> Result<(), String> {
+        let socket = self.socket(addr)?;
+        let fresh = || send_0rtt(&socket, &self.identity, &peer.x25519_pk, addr, msg).map_err(err);
+        if !matches!(msg, ProtoMsg::LiveDatagram(_)) {
+            return fresh().map(drop);
+        }
+        let mut sessions = self.sessions.lock().map_err(err)?;
+        let key = (peer.peer_id, addr.to_owned());
+        if let Some(session) = sessions.get_mut(&key) {
+            return send_transport(&socket, session, addr, msg).map_err(err);
+        }
+        sessions.insert(key, fresh()?);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatagramFrame {
+    pub sender: PeerId,
+    pub channel_id: ChannelId,
+    pub stream_id: u32,
+    pub seq: u64,
+    pub pts_us: u64,
+    pub media: MediaTag,
+    pub payload: Vec<u8>,
+}
+
+impl From<(PeerId, LiveDatagram)> for DatagramFrame {
+    fn from((sender, dg): (PeerId, LiveDatagram)) -> Self {
+        Self {
+            sender,
+            channel_id: ChannelId(dg.channel_id),
+            stream_id: dg.stream_id,
+            seq: dg.seq,
+            pts_us: dg.pts_us,
+            media: dg.media_tag.into(),
+            payload: dg.payload,
+        }
+    }
+}
+
+pub struct DatagramSub {
+    receiver: Mutex<mpsc::Receiver<(PeerId, LiveDatagram)>>,
+}
+
+impl DatagramSub {
+    pub fn recv(&self) -> Result<DatagramFrame, String> {
+        self.receiver
+            .lock()
+            .map_err(|e| e.to_string())?
+            .recv()
+            .map(Into::into)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<DatagramFrame>, String> {
+        let rx = self.receiver.lock().map_err(|e| e.to_string())?;
+        receive_timeout(&rx, timeout).map(|frame| frame.map(Into::into))
+    }
+
+    pub fn try_recv(&self) -> Result<Option<DatagramFrame>, String> {
+        self.recv_timeout(Duration::ZERO)
+    }
+}
+
+fn receive_timeout<T>(rx: &mpsc::Receiver<T>, timeout: Duration) -> Result<Option<T>, String> {
+    match rx.recv_timeout(timeout) {
+        Ok(value) => Ok(Some(value)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub struct ChannelSub {
+    store: HomeStore,
+    channel_id: ChannelId,
+    inbox: Mutex<Inbox>,
+}
+
+struct Inbox {
+    backlog: std::collections::VecDeque<Envelope>,
+    seen: std::collections::HashSet<ValId>,
+    receiver: Option<mpsc::Receiver<Envelope>>,
+}
+
+impl ChannelSub {
+    pub fn recv(&self) -> Result<Envelope, String> {
+        self.receive(None)?
+            .ok_or_else(|| "no live daemon".to_owned())
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<Envelope>, String> {
+        self.receive(Some(timeout))
+    }
+
+    pub fn try_recv(&self) -> Result<Option<Envelope>, String> {
+        self.recv_timeout(Duration::ZERO)
+    }
+
+    fn receive(&self, timeout: Option<Duration>) -> Result<Option<Envelope>, String> {
+        let mut inbox = self.inbox.lock().map_err(|e| e.to_string())?;
+        if let Some(env) = inbox.backlog.pop_front() {
+            return Ok(Some(env));
+        }
+        let start = std::time::Instant::now();
+        if inbox.receiver.is_some() {
+            while let Some(rx) = &inbox.receiver {
+                let env = match timeout {
+                    None => rx.recv().map_err(|e| e.to_string())?,
+                    Some(limit) => {
+                        match receive_timeout(rx, limit.saturating_sub(start.elapsed()))? {
+                            Some(env) => env,
+                            None => return Ok(None),
+                        }
+                    }
+                };
+                if inbox.seen.insert(env.val_id()) {
+                    return Ok(Some(env));
+                }
+            }
+            return Ok(None);
+        }
+        // Offline/open-only node: check WAL on disk for newly appended envelopes.
+        let wal = self
+            .store
+            .open_wal(&self.channel_id)
+            .map_err(|e| e.to_string())?;
+        for env in wal.envelopes() {
+            if inbox.seen.insert(env.val_id()) {
+                inbox.backlog.push_back(env.clone());
+            }
+        }
+        Ok(inbox.backlog.pop_front())
+    }
+
+    /// Persist the cursor immediately after this envelope in WAL order.
+    pub fn ack(&self, val_id: ValId) -> Result<(), String> {
+        let wal = self
+            .store
+            .open_wal(&self.channel_id)
+            .map_err(|e| e.to_string())?;
+        let idx = wal
+            .envelopes()
+            .iter()
+            .position(|env| env.val_id() == val_id)
+            .ok_or("unknown envelope in channel")?;
+        CursorStore::save(
+            &self.store.cursor_path(&self.channel_id),
+            &CursorState {
+                next_index: (idx + 1) as u64,
+                last_val_id: Some(val_id),
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+impl HelloNode {
+    pub fn subscribe_datagrams(&self, channel: &str) -> Result<DatagramSub, String> {
+        let hub = self
+            .hub
+            .as_ref()
+            .ok_or("datagrams require HelloNode::start")?;
+        let channel_id = self.channel(channel)?.channel_id;
+        Ok(DatagramSub {
+            receiver: Mutex::new(hub.subscribe_datagrams(channel_id)),
+        })
+    }
+
+    pub fn subscribe(&self, channel: &str) -> Result<ChannelSub, String> {
+        let channel_id = self.channel(channel)?.channel_id;
+        // Register first. Anything also present in the snapshot is filtered by ID.
+        let receiver = self
+            .hub
+            .as_ref()
+            .map(|hub| hub.subscribe_channel(channel_id));
+        let wal = self
+            .store
+            .open_wal(&channel_id)
+            .map_err(|e| e.to_string())?;
+        let state =
+            CursorStore::load(&self.store.cursor_path(&channel_id)).map_err(|e| e.to_string())?;
+        let next =
+            usize::try_from(state.next_index).map_err(|_| WalError::CorruptCursor.to_string())?;
+        let entries = wal.envelopes();
+        if next > entries.len()
+            || next.checked_sub(1).map(|i| entries[i].val_id()) != state.last_val_id
+        {
+            return Err(WalError::CorruptCursor.to_string());
+        }
+        Ok(ChannelSub {
+            store: self.store.clone(),
+            channel_id,
+            inbox: Mutex::new(Inbox {
+                backlog: entries[next..].iter().cloned().collect(),
+                seen: entries.iter().map(Envelope::val_id).collect(),
+                receiver,
+            }),
+        })
+    }
+}
