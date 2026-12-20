@@ -123,7 +123,21 @@ impl HomeStore {
             Err(e) => Err(e.into()),
         }
     }
-    pub fn load_peers(&self) -> Result<Vec<PeerRecord>, WalError> {
+    fn meta_lock(&self, exclusive: bool) -> Result<fs::File, WalError> {
+        fs::create_dir_all(&self.home)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(self.home.join(".meta.lock"))?;
+        if exclusive {
+            file.lock()?;
+        } else {
+            file.lock_shared()?;
+        }
+        Ok(file)
+    }
+    fn load_peers_unlocked(&self) -> Result<Vec<PeerRecord>, WalError> {
         read_rows(&self.home.join("peers.tab"), |[id, ed, x, addr]| {
             let peer_id = PeerId::from_hex(id)?;
             let ed25519_pk = from_hex_32(ed)?;
@@ -138,6 +152,10 @@ impl HomeStore {
             })
         })
     }
+    pub fn load_peers(&self) -> Result<Vec<PeerRecord>, WalError> {
+        let _lock = self.meta_lock(false)?;
+        self.load_peers_unlocked()
+    }
     pub fn get_peer(&self, id: &PeerId) -> Result<Option<PeerRecord>, WalError> {
         Ok(self.load_peers()?.into_iter().find(|r| &r.peer_id == id))
     }
@@ -145,7 +163,8 @@ impl HomeStore {
         if PeerId::from_ed25519_pk(&record.ed25519_pk) != record.peer_id {
             return Err(WalError::Invalid("peer key mismatch"));
         }
-        let mut rows = self.load_peers()?;
+        let _lock = self.meta_lock(true)?;
+        let mut rows = self.load_peers_unlocked()?;
         rows.retain(|r| r.peer_id != record.peer_id);
         rows.push(record);
         let mut data = String::new();
@@ -160,7 +179,7 @@ impl HomeStore {
         }
         atomic_write(&self.home.join("peers.tab"), data.as_bytes())
     }
-    pub fn load_channels(&self) -> Result<Vec<ChannelRecord>, WalError> {
+    fn load_channels_unlocked(&self) -> Result<Vec<ChannelRecord>, WalError> {
         read_rows(
             &self.home.join("channels.tab"),
             |[id, name, peers, invite]| {
@@ -181,8 +200,13 @@ impl HomeStore {
             },
         )
     }
+    pub fn load_channels(&self) -> Result<Vec<ChannelRecord>, WalError> {
+        let _lock = self.meta_lock(false)?;
+        self.load_channels_unlocked()
+    }
     pub fn upsert_channel(&self, record: ChannelRecord) -> Result<(), WalError> {
-        let mut rows = self.load_channels()?;
+        let _lock = self.meta_lock(true)?;
+        let mut rows = self.load_channels_unlocked()?;
         rows.retain(|r| r.channel_id != record.channel_id);
         rows.push(record);
         let mut data = String::new();

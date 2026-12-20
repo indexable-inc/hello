@@ -1,0 +1,43 @@
+#![forbid(unsafe_code)]
+
+use hello::HelloNode;
+
+pub fn connect(
+    default_channel: &str,
+    banner: Option<&mut bool>,
+) -> Result<(HelloNode, String), String> {
+    let mut home = format!(".hello-{default_channel}");
+    let mut udp = "127.0.0.1:0".to_owned();
+    let mut channel = default_channel.to_owned();
+    let mut invite = None;
+    let mut banner = banner;
+    let mut args = std::env::args().skip(1);
+    while let Some(flag) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag.as_str() {
+            "--home" => home = value()?,
+            "--udp" => udp = value()?,
+            "--channel" => channel = value()?,
+            "--invite" => invite = Some(value()?),
+            "--macos-banner" => {
+                *banner
+                    .as_deref_mut()
+                    .ok_or("banner requires notify_overlay")? = true
+            }
+            _ => return Err(format!("unknown option {flag}")),
+        }
+    }
+    let node = HelloNode::start(home, &udp)?;
+    if let Some(token) = invite {
+        channel = node.join(&token)?;
+    } else {
+        println!(
+            "Invite: {}",
+            node.invite(&channel, 3600, None)?.encode_token()
+        );
+    }
+    Ok((node, channel))
+}

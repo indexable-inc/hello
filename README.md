@@ -27,6 +27,23 @@ All functionality composes over one canonical signed envelope and three clean, `
    - Signed, TTL-bounded capability invite tokens (`hlo1.<base64url>`).
    - Human-readable and `--json` JSONL agent CLI.
 
+## Use as a Library
+
+```rust
+fn overlay(invite: &str) -> Result<(), String> {
+    let node = hello::HelloNode::start(".hello-overlay", "127.0.0.1:0")?;
+    let channel = node.join(invite)?;
+    let sub = node.subscribe(&channel)?;
+    loop {
+        let msg = sub.recv()?;
+        println!("🔔 {channel} | {}", msg.text_lossy());
+        sub.ack(msg.val_id())?;
+    }
+}
+```
+
+See `examples/notify_overlay.bl` for macOS banners and `examples/voice_echo.bl` for WAL-free audio. Both default to loopback. Set `--udp` to a reachable address for remote peers.
+
 ## CLI Reference
 
 ```bash
@@ -73,15 +90,21 @@ Follow [skills/hello-connect/SKILL.md](skills/hello-connect/SKILL.md) to generat
 ```text
 src/
   lib.bl        # #![forbid(unsafe_code)] crate root
+  client.bl     # Embedded HelloNode and durable and live subscriptions
   crypto.bl     # BLAKE3, SHA-512, X25519, Ed25519, ChaCha20-Poly1305, 0-RTT Noise_IK
   wal.bl        # Canonical HLO1 Envelope, StreamFrame, BLAKE3-framed HWL1 WAL, HCR1 Cursor
   channel.bl    # HomeStore, signed InviteToken, Merkle-head ChannelDag & 1-RTT catch-up
   p2p.bl        # Wire framing, Noise UDP transport, NAT hole-punch, opaque relay framing
   daemon.bl     # Resident P2P + WAL sync node + zero-knowledge relay mode
   main.bl       # 8-subcommand CLI (human + --json JSONL)
+examples/
+  common.bl          # Shared options and invite handling
+  notify_overlay.bl  # Terminal notifications and optional macOS banners
+  voice_echo.bl      # PCM16 and Opus datagram echo
 skills/hello-connect/SKILL.md  # Friend onboarding and agent wake-up
 tests/
   hello_e2e.bl  # Live cross-process 2-peer E2E test suite
+  lib_api_e2e.bl # In-process library E2E tests
 docs/
   protocol.md   # Wire & storage format specification
 ```

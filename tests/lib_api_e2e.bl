@@ -1,0 +1,186 @@
+#![forbid(unsafe_code)]
+
+use hello::{
+    crypto::Identity,
+    wal::{KIND_EVENT, KIND_MESSAGE},
+    ChannelId, DatagramFrame, HelloNode, MediaTag,
+};
+use std::{
+    fs, io,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+const BIND: &str = "127.0.0.1:0";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new() -> Self {
+        let id = Identity::generate().unwrap().peer_id;
+        let path = std::env::temp_dir().join(format!("hello-lib-{}", id.to_hex()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn wal_size(&self, channel: ChannelId) -> u64 {
+        let path = self
+            .0
+            .join("channels")
+            .join(format!("{}.wal", channel.to_hex()));
+        match fs::metadata(path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("reading WAL size failed: {e}"),
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn connect(
+    a: &Home,
+    b: &Home,
+    channel: &str,
+) -> Result<(HelloNode, HelloNode, String, ChannelId), String> {
+    let a = HelloNode::start(&a.0, BIND)?;
+    let b = HelloNode::start(&b.0, BIND)?;
+    let invite = a.invite(channel, 3600, None)?;
+    let joined = b.join(&invite.encode_token())?;
+    assert_eq!(joined, channel);
+    Ok((a, b, joined, ChannelId(invite.channel_id)))
+}
+
+#[test]
+fn lib_invite_join_subscribe_send_fast() -> Result<(), String> {
+    let (home_a, home_b) = (Home::new(), Home::new());
+    let (a, b, ch, _) = connect(&home_a, &home_b, "alerts")?;
+    let sub = b.subscribe(&ch)?;
+    let start = Instant::now();
+    let id = a.send(&ch, "hello")?;
+    let send_dur = start.elapsed();
+    let recv_start = Instant::now();
+    let msg = sub.recv_timeout(TIMEOUT)?.expect("missing text");
+    let recv_dur = recv_start.elapsed();
+    let total = start.elapsed();
+    eprintln!(
+        "durable send -> recv_timeout: send={send_dur:?}, recv={recv_dur:?}, total={total:?}"
+    );
+    assert_eq!(msg.sender, a.peer_id());
+    assert_eq!(msg.kind, KIND_MESSAGE);
+    assert_eq!(msg.text().unwrap(), "hello");
+    assert_eq!(msg.val_id(), id);
+
+    let bytes = [0, 255, 42];
+    let id = a.send_event(&ch, &bytes)?;
+    let event = sub.recv_timeout(TIMEOUT)?.expect("missing event");
+    assert_eq!(event.sender, a.peer_id());
+    assert_eq!(event.kind, KIND_EVENT);
+    assert_eq!(event.payload, bytes);
+    assert_eq!(event.val_id(), id);
+    #[cfg(not(debug_assertions))]
+    assert!(total < Duration::from_millis(250));
+    #[cfg(debug_assertions)]
+    assert!(total < Duration::from_millis(1000));
+    Ok(())
+}
+
+#[test]
+fn lib_ack_persists_cursor_across_restart_offline_catchup() -> Result<(), String> {
+    let (home_a, home_b) = (Home::new(), Home::new());
+    let (a, b, ch, _) = connect(&home_a, &home_b, "alerts")?;
+    let sub = b.subscribe(&ch)?;
+    let first = a.send(&ch, "one")?;
+    let msg = sub.recv_timeout(TIMEOUT)?.expect("missing first message");
+    assert_eq!(msg.val_id(), first);
+    sub.ack(msg.val_id())?;
+    drop(sub);
+    drop(b);
+
+    let second = a.send(&ch, "two")?;
+    let third = a.send(&ch, "three")?;
+    let b = HelloNode::start(&home_b.0, BIND)?;
+    let sub = b.subscribe(&ch)?;
+    for id in [second, third] {
+        let msg = sub.recv_timeout(TIMEOUT)?.expect("missing offline message");
+        assert_eq!(msg.val_id(), id);
+        sub.ack(msg.val_id())?;
+    }
+    assert_eq!(sub.try_recv()?, None);
+    assert_eq!(sub.recv_timeout(Duration::from_millis(350))?, None);
+    Ok(())
+}
+
+#[test]
+fn lib_live_datagrams_zero_wal_growth() -> Result<(), String> {
+    let (home_a, home_b) = (Home::new(), Home::new());
+    let (a, b, ch, channel_id) = connect(&home_a, &home_b, "voice")?;
+    let sizes = || (home_a.wal_size(channel_id), home_b.wal_size(channel_id));
+    let before = sizes();
+    assert_eq!(before, (0, 0));
+    let sub = b.subscribe_datagrams(&ch)?;
+    let frames: Vec<_> = (0..16)
+        .map(|seq| DatagramFrame {
+            sender: a.peer_id(),
+            channel_id,
+            stream_id: 17,
+            seq,
+            pts_us: seq * 20_000,
+            media: if seq % 2 == 0 {
+                MediaTag::Pcm16
+            } else {
+                MediaTag::Opus
+            },
+            payload: vec![seq as u8; 320],
+        })
+        .collect();
+    let start = Instant::now();
+    for f in &frames {
+        a.send_datagram(&ch, f.stream_id, f.seq, f.pts_us, f.media, &f.payload)?;
+    }
+    for expected in &frames {
+        let frame = sub.recv_timeout(TIMEOUT)?.expect("missing live frame");
+        assert_eq!(&frame, expected);
+    }
+    let mean = start.elapsed() / frames.len() as u32;
+    eprintln!("mean time per live frame: {mean:?}");
+    #[cfg(not(debug_assertions))]
+    assert!(mean < Duration::from_millis(5));
+    assert_eq!(sizes(), before);
+    Ok(())
+}
+
+#[test]
+fn lib_open_persists_peer_id() -> Result<(), String> {
+    let home = Home::new();
+    let id = HelloNode::open(&home.0)?.peer_id();
+    assert_eq!(HelloNode::open(&home.0)?.peer_id(), id);
+    Ok(())
+}
+
+#[test]
+fn lib_local_backlog_and_live_delivery() -> Result<(), String> {
+    let home = Home::new();
+    let node = HelloNode::start(&home.0, BIND)?;
+    node.invite("local", 3600, None)?;
+    let first = node.send("local", "backlog")?;
+    let sub = node.subscribe("local")?;
+    let second = node.send_event("local", &[0xff])?;
+    assert_eq!(sub.try_recv()?.unwrap().val_id(), first);
+    let event = sub.try_recv()?.unwrap();
+    assert_eq!(event.val_id(), second);
+    assert!(event.text().is_err());
+    assert_eq!(event.text_lossy(), "�");
+    assert_eq!(sub.try_recv()?, None);
+    sub.ack(second)?;
+    drop(node);
+    let offline = HelloNode::open(&home.0)?;
+    assert!(offline.subscribe_datagrams("local").is_err());
+    assert_eq!(offline.subscribe("local")?.try_recv()?, None);
+    Ok(())
+}

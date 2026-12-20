@@ -83,6 +83,46 @@ pub const MEDIA_RAW: u16 = 0;
 pub const MEDIA_PCM16: u16 = 1;
 pub const MEDIA_OPUS: u16 = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaTag {
+    Raw,
+    Pcm16,
+    Opus,
+    Custom(u16),
+}
+
+impl MediaTag {
+    pub fn to_u16(self) -> u16 {
+        match self {
+            Self::Raw => MEDIA_RAW,
+            Self::Pcm16 => MEDIA_PCM16,
+            Self::Opus => MEDIA_OPUS,
+            Self::Custom(tag) => tag,
+        }
+    }
+
+    pub fn from_u16(tag: u16) -> Self {
+        match tag {
+            MEDIA_RAW => Self::Raw,
+            MEDIA_PCM16 => Self::Pcm16,
+            MEDIA_OPUS => Self::Opus,
+            other => Self::Custom(other),
+        }
+    }
+}
+
+impl From<MediaTag> for u16 {
+    fn from(media: MediaTag) -> Self {
+        media.to_u16()
+    }
+}
+
+impl From<u16> for MediaTag {
+    fn from(tag: u16) -> Self {
+        Self::from_u16(tag)
+    }
+}
+
 pub fn parse_media_tag(s: &str) -> Result<u16, WalError> {
     match s.to_ascii_lowercase().as_str() {
         "raw" => Ok(MEDIA_RAW),
@@ -192,6 +232,14 @@ pub struct Envelope {
 }
 
 impl Envelope {
+    pub fn text(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.payload)
+    }
+
+    pub fn text_lossy(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.payload)
+    }
+
     pub fn unsigned_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MIN_LEN + self.payload.len());
         out.extend(self.magic);
@@ -435,13 +483,37 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), WalError> {
         file.write_all(bytes)?;
         file.sync_data()?;
         drop(file);
-        match fs::rename(&temp, path) {
-            #[cfg(windows)]
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                fs::remove_file(path)?;
-                fs::rename(&temp, path)
+        #[cfg(not(windows))]
+        {
+            fs::rename(&temp, path)
+        }
+        #[cfg(windows)]
+        {
+            let mut last_err = None;
+            for attempt in 0..8 {
+                match fs::rename(&temp, path) {
+                    Ok(()) => return Ok(()),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        let _ = fs::remove_file(path);
+                        match fs::rename(&temp, path) {
+                            Ok(()) => return Ok(()),
+                            Err(err) => {
+                                last_err = Some(err);
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    5 * (attempt + 1),
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            other => other,
+            Err(last_err.unwrap_or_else(|| io::Error::other("atomic replace failed")))
         }
     })();
     if result.is_err() {

@@ -10,16 +10,16 @@ use crate::{
         open_incoming_packet, send_0rtt, send_0rtt_via_relay, sign_join_announce,
         verify_join_announce, P2pError, ProtoMsg, RelayRouter, FRAME_RELAY_FORWARD,
     },
-    wal::{atomic_write, ChannelId, Envelope, KIND_LIVE_DATAGRAM},
+    wal::{atomic_write, ChannelId, Envelope, LiveDatagram, KIND_LIVE_DATAGRAM},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, Write},
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -34,7 +34,62 @@ pub struct DaemonConfig {
     pub relay_mode: bool,
 }
 
+type Subscribers<T> = Mutex<HashMap<ChannelId, Vec<mpsc::Sender<T>>>>;
+
+fn subscribe<T>(subscribers: &Subscribers<T>, id: ChannelId) -> mpsc::Receiver<T> {
+    let (tx, rx) = mpsc::channel();
+    subscribers.lock().unwrap().entry(id).or_default().push(tx);
+    rx
+}
+
+fn publish<T: Clone>(subscribers: &Subscribers<T>, id: ChannelId, event: T) {
+    let mut channels = subscribers.lock().unwrap();
+    if let Some(senders) = channels.get_mut(&id) {
+        senders.retain(|tx| tx.send(event.clone()).is_ok());
+        if senders.is_empty() {
+            channels.remove(&id);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DaemonHub {
+    envelopes: Subscribers<Envelope>,
+    datagrams: Subscribers<(PeerId, LiveDatagram)>,
+    sync: Subscribers<()>,
+}
+
+impl DaemonHub {
+    pub(crate) fn subscribe_channel(&self, channel_id: ChannelId) -> mpsc::Receiver<Envelope> {
+        subscribe(&self.envelopes, channel_id)
+    }
+
+    pub(crate) fn subscribe_datagrams(
+        &self,
+        channel_id: ChannelId,
+    ) -> mpsc::Receiver<(PeerId, LiveDatagram)> {
+        subscribe(&self.datagrams, channel_id)
+    }
+
+    pub(crate) fn watch_sync(&self, channel_id: ChannelId) -> mpsc::Receiver<()> {
+        subscribe(&self.sync, channel_id)
+    }
+
+    pub(crate) fn publish_envelope(&self, env: Envelope) {
+        publish(&self.envelopes, ChannelId(env.channel_id), env);
+    }
+
+    pub(crate) fn publish_datagram(&self, sender: PeerId, dg: LiveDatagram) {
+        publish(&self.datagrams, ChannelId(dg.channel_id), (sender, dg));
+    }
+
+    pub(crate) fn notify_sync(&self, channel_id: ChannelId) {
+        publish(&self.sync, channel_id, ());
+    }
+}
+
 pub struct RunningDaemon {
+    socket: UdpSocket,
     addr: SocketAddr,
     quit: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -42,7 +97,21 @@ pub struct RunningDaemon {
 
 impl RunningDaemon {
     pub fn spawn(cfg: DaemonConfig) -> Result<Self, P2pError> {
+        Self::launch(Daemon::bind(cfg)?)
+    }
+
+    pub(crate) fn spawn_with_hub(cfg: DaemonConfig, hub: Arc<DaemonHub>) -> Result<Self, P2pError> {
         let mut daemon = Daemon::bind(cfg)?;
+        daemon.hub = Some(hub);
+        Self::launch(daemon)
+    }
+
+    pub(crate) fn try_clone_socket(&self) -> io::Result<UdpSocket> {
+        self.socket.try_clone()
+    }
+
+    fn launch(mut daemon: Daemon) -> Result<Self, P2pError> {
+        let socket = daemon.socket.try_clone()?;
         let addr = daemon.local;
         let quit = Arc::new(AtomicBool::new(false));
         let flag = quit.clone();
@@ -52,6 +121,7 @@ impl RunningDaemon {
             }
         })?;
         Ok(Self {
+            socket,
             addr,
             quit,
             worker: Some(worker),
@@ -68,6 +138,15 @@ impl RunningDaemon {
 impl Drop for RunningDaemon {
     fn drop(&mut self) {
         self.quit.store(true, Ordering::Release);
+        let mut wake = self.addr;
+        if wake.ip().is_unspecified() {
+            wake.set_ip(if wake.is_ipv4() {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            });
+        }
+        let _ = self.socket.send_to(&[0], wake);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -82,6 +161,14 @@ pub fn run_daemon_blocking(cfg: DaemonConfig) -> Result<(), P2pError> {
 }
 
 pub fn ingest(store: &HomeStore, identity: &Identity, env: &Envelope) -> Result<(), P2pError> {
+    ingest_new(store, identity, env).map(|_| ())
+}
+
+pub(crate) fn ingest_new(
+    store: &HomeStore,
+    identity: &Identity,
+    env: &Envelope,
+) -> Result<bool, P2pError> {
     // A live frame cannot be made durable by wrapping it in an EnvelopePush.
     if env.kind == KIND_LIVE_DATAGRAM {
         return Err(CryptoError::SilentDrop.into());
@@ -95,17 +182,18 @@ pub fn ingest(store: &HomeStore, identity: &Identity, env: &Envelope) -> Result<
             .ed25519_pk
     };
     let mut wal = store.open_wal(&ChannelId(env.channel_id))?;
-    verify_and_append(&mut wal, env, &key)?;
-    Ok(())
+    Ok(verify_and_append(&mut wal, env, &key)?)
 }
 
 struct Daemon {
+    hub: Option<Arc<DaemonHub>>,
     cfg: DaemonConfig,
     socket: UdpSocket,
     local: SocketAddr,
     store: HomeStore,
     identity: Identity,
     sessions: HashMap<u64, NoiseSession>,
+    announced: HashSet<(ChannelId, PeerId)>,
     router: RelayRouter,
 }
 
@@ -124,12 +212,14 @@ impl Daemon {
         })?;
         atomic_write(&store.daemon_addr_path(), local.to_string().as_bytes())?;
         Ok(Self {
+            hub: None,
             cfg,
             socket,
             local,
             store,
             identity,
             sessions: HashMap::new(),
+            announced: HashSet::new(),
             router: RelayRouter::default(),
         })
     }
@@ -266,11 +356,17 @@ impl Daemon {
                 }
             }
             ProtoMsg::EnvelopePush(env) => {
-                ingest(&self.store, &self.identity, &env)?;
+                let is_new = ingest_new(&self.store, &self.identity, &env)?;
                 let id = ChannelId(env.channel_id);
+                if is_new {
+                    if let Some(hub) = &self.hub {
+                        hub.publish_envelope(env);
+                    }
+                }
                 self.add_peer(id, id.to_hex(), peer)?;
             }
             ProtoMsg::HaveHeads { channel_id, heads } => {
+                self.announced.insert((channel_id, peer));
                 let wal = self.store.open_wal(&channel_id)?;
                 let dag = ChannelDag::new(wal.envelopes());
                 for env in dag.missing_for_remote(&heads) {
@@ -283,6 +379,9 @@ impl Daemon {
                         missing_ids,
                         have_heads: dag.heads(),
                     })?;
+                }
+                if let Some(hub) = &self.hub {
+                    hub.notify_sync(channel_id);
                 }
             }
             ProtoMsg::WantEnvelopes {
@@ -300,7 +399,11 @@ impl Daemon {
                 observed_addr: remote.clone(),
             })?,
             ProtoMsg::HolePunchAck { .. } => {}
-            ProtoMsg::LiveDatagram(_) => {}
+            ProtoMsg::LiveDatagram(dg) => {
+                if let Some(hub) = &self.hub {
+                    hub.publish_datagram(peer, dg);
+                }
+            }
         }
         Ok(())
     }
@@ -344,11 +447,15 @@ impl Daemon {
                     }
                 };
                 if let Some(token) = &channel.pending_invite {
-                    send(&sign_join_announce(
-                        &self.identity,
-                        token.clone(),
-                        self.local.to_string(),
-                    ));
+                    if !self.announced.contains(&(channel_id, id)) {
+                        // JoinAnnounce triggers an immediate HaveHeads reply from the inviter.
+                        send(&sign_join_announce(
+                            &self.identity,
+                            token.clone(),
+                            self.local.to_string(),
+                        ));
+                        continue;
+                    }
                 }
                 send(&msg);
             }

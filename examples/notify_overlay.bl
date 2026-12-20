@@ -1,0 +1,46 @@
+#![forbid(unsafe_code)]
+
+#[path = "common.bl"]
+mod common;
+
+use std::process::Command;
+
+fn show_banner(title: &str, message: &str) {
+    const SCRIPT: &str = r#"on run argv
+        display notification (item 2 of argv) with title (item 1 of argv)
+    end run"#;
+    match Command::new("osascript")
+        .args(["-e", SCRIPT, title, message])
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("osascript exited with {status}"),
+        Err(err) => eprintln!("Could not display banner: {err}"),
+    }
+}
+
+fn main() -> Result<(), String> {
+    let mut banner = false;
+    let (node, channel) = common::connect("alerts", Some(&mut banner))?;
+    let sub = node.subscribe(&channel)?;
+    loop {
+        let msg = sub.recv()?;
+        let title = format!("#{} · {}", channel, &msg.sender.to_hex()[..12]);
+        let message = msg.text_lossy();
+        println!("╭{}╮", "─".repeat(50));
+        for line in std::iter::once(title.as_str()).chain(message.lines()) {
+            let chars: Vec<_> = line
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            for chunk in chars.chunks(48) {
+                println!("│ {:48} │", chunk.iter().collect::<String>());
+            }
+        }
+        println!("╰{}╯", "─".repeat(50));
+        if banner {
+            show_banner(&title, &message);
+        }
+        sub.ack(msg.val_id())?;
+    }
+}

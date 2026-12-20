@@ -52,7 +52,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Run debug test suite (unit + live E2E)
         run: cargo test --verbose
+      - name: Build examples (debug)
+        run: cargo build --examples --verbose
       - name: Run release test suite (unit + live E2E)
         run: cargo test --release --verbose
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build release binary and examples
+        run: cargo build --release --bins --examples
