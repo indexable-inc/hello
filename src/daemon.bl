@@ -13,7 +13,7 @@ use crate::{
     wal::{atomic_write, ChannelId, Envelope, LiveDatagram, KIND_LIVE_DATAGRAM},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, Write},
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
@@ -193,6 +193,7 @@ struct Daemon {
     store: HomeStore,
     identity: Identity,
     sessions: HashMap<u64, NoiseSession>,
+    announced: HashSet<(ChannelId, PeerId)>,
     router: RelayRouter,
 }
 
@@ -218,6 +219,7 @@ impl Daemon {
             store,
             identity,
             sessions: HashMap::new(),
+            announced: HashSet::new(),
             router: RelayRouter::default(),
         })
     }
@@ -364,6 +366,7 @@ impl Daemon {
                 self.add_peer(id, id.to_hex(), peer)?;
             }
             ProtoMsg::HaveHeads { channel_id, heads } => {
+                self.announced.insert((channel_id, peer));
                 let wal = self.store.open_wal(&channel_id)?;
                 let dag = ChannelDag::new(wal.envelopes());
                 for env in dag.missing_for_remote(&heads) {
@@ -444,11 +447,15 @@ impl Daemon {
                     }
                 };
                 if let Some(token) = &channel.pending_invite {
-                    send(&sign_join_announce(
-                        &self.identity,
-                        token.clone(),
-                        self.local.to_string(),
-                    ));
+                    if !self.announced.contains(&(channel_id, id)) {
+                        // JoinAnnounce triggers an immediate HaveHeads reply from the inviter.
+                        send(&sign_join_announce(
+                            &self.identity,
+                            token.clone(),
+                            self.local.to_string(),
+                        ));
+                        continue;
+                    }
                 }
                 send(&msg);
             }

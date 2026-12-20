@@ -46,7 +46,7 @@ impl HelloNode {
                     home: node.store.home.clone(),
                     udp_addr: bind_udp.into(),
                     relay_addr: None,
-                    sync_interval_ms: 250,
+                    sync_interval_ms: 2000,
                     relay_mode: false,
                 },
                 hub.clone(),
@@ -148,29 +148,23 @@ impl HelloNode {
         self.store.upsert_channel(ch).map_err(err)?;
         if !addr.is_empty() {
             let socket = self.socket(addr)?;
-            let wal = self.store.open_wal(&channel_id).map_err(err)?;
-            let heads = ChannelDag::new(wal.envelopes()).heads();
             let reply = self.hub.as_ref().map(|h| h.watch_sync(channel_id));
             let local = self
                 .daemon
                 .as_ref()
                 .map(|d| d.local_addr().to_string())
                 .unwrap_or_default();
-            for msg in [
-                sign_join_announce(&self.identity, invite_str.into(), local),
-                ProtoMsg::HaveHeads { channel_id, heads },
-            ] {
-                send_0rtt(
-                    &socket,
-                    &self.identity,
-                    &token.inviter_x25519_pk,
-                    addr,
-                    &msg,
-                )
-                .map_err(err)?;
-            }
+            // JoinAnnounce registers us on the inviter and triggers an immediate HaveHeads reply.
+            send_0rtt(
+                &socket,
+                &self.identity,
+                &token.inviter_x25519_pk,
+                addr,
+                &sign_join_announce(&self.identity, invite_str.into(), local),
+            )
+            .map_err(err)?;
             if let Some(rx) = reply {
-                let _ = rx.recv_timeout(Duration::from_millis(300));
+                let _ = rx.recv_timeout(Duration::from_secs(2));
             }
         }
         Ok(token.channel_name)
